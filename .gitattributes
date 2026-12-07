@@ -1,0 +1,8 @@
+# 统一换行符，避免 Windows/Linux 协作时整个文件显示成"全改"
+* text=auto eol=lf
+
+# Keil 工程文件必须保持 CRLF，否则某些版本的 UV4 解析会出问题
+*.uvprojx  text eol=crlf
+*.uvoptx   text eol=crlf
+*.s        text eol=crlf
+*.uvguix.* text eol=crlf
