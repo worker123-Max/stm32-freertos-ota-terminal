@@ -263,6 +263,24 @@ BKP 靠纽扣电池，电池没电就丢了——那种情况下 App 区已经�
 - Keil MDK 5.x + ARMCC
 - Node.js 18+（OTA 服务器）
 
+### 首次编译前：填写本地配置
+
+仓库里**不含真实的 WiFi 密码和云平台密钥**，只放了一份模板：
+
+```bash
+cp Core/Inc/esp8266_config.h.example Core/Inc/esp8266_config.h
+```
+
+然后打开 `esp8266_config.h` 填三项：
+
+| 宏 | 填什么 |
+|---|---|
+| `WIFI_SSID` / `WIFI_PASS` | 你的热点或路由器 |
+| `MQTT_USER` / `MQTT_PASS` | 云平台控制台的 AccessToken / ProjectKey |
+| `OTA_SERVER_IP` | 跑固件服务器那台电脑的局域网 IP |
+
+`Core/Inc/esp8266_config.h` 已经在 `.gitignore` 里，改完不会被提交，也不会在 `git status` 里冒出来。
+
 ### 先烧 Bootloader（只需一次）
 
 ```
