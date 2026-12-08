@@ -318,7 +318,8 @@ static uint8_t  g_flash_test    = 0xFF; /* v39：上电自检结果，0=通过 *
 #define PAGE_WAVE   7
 #define PAGE_OTA    8     /* v50：固件升级页 */
 #define PAGE_RTOS   9     /* v53：系统诊断页（CPU 空闲率 / 栈水位 / 堆） */
-#define UI_PAGES    10
+#define PAGE_CFG    10    /* v56：配置自检页（RAM / Flash / 编译期三份地址） */
+#define UI_PAGES    11
 
 #define UI_LINES    4
 #define LINE_CHARS  16
@@ -327,6 +328,21 @@ static uint8_t g_page       = 0;
 static uint8_t g_shown_page = 0xFF;
 static uint8_t g_hist_view  = 0;
 static uint32_t g_disp_tick = 0;
+
+/* v56：云端要求把屏幕切到某一页。
+ *
+ * 为什么需要：收到 ota 命令后，OTA 在后台跑，状态只写在第 9 页。
+ * 而人这时候多半停在第 11 页（正在看改 IP 的效果），屏幕上一点变化都没有 ——
+ * 表现就是"发了 ota，板子没反应"，可实际上服务器那边已经收到下载请求了。
+ * 让屏幕自己跳过去，就不用人猜。
+ *
+ * 单字节写是原子的，ESP 任务写、UI 任务读，不加锁也安全。 */
+static volatile uint8_t g_force_page = 0xFF;
+
+/* v56：收到 ota，但地址还没落盘 —— 挂起等落盘完成自动开始。
+ * 早期做法是直接拒收（回 WAIT SAVE），要人再发一遍，实际用起来就是"发一次没反应"。 */
+static volatile uint8_t s_ota_req;
+static uint32_t         s_ota_req_tick;
 static char    g_line [UI_LINES][LINE_CHARS + 1];
 static char    g_cache[UI_LINES][LINE_CHARS + 1];
 
@@ -899,7 +915,7 @@ static void UI_BuildPage(void)
         } else {
             /* v52：把版本号挂在"待机"行上 —— 板上是不是新程序，翻到这页
              * 不用按键就能看出来（旧版只显示 "OTA READY"，没有 v52）。 */
-            snprintf(g_line[0], LINE_CHARS + 1, "OTA READY v55");
+            snprintf(g_line[0], LINE_CHARS + 1, "OTA READY v56");
             snprintf(g_line[1], LINE_CHARS + 1, "LAST VER %lu",
                      (unsigned long)Ota_PendingVersion());
             snprintf(g_line[2], LINE_CHARS + 1, "K2=START %u",
@@ -934,9 +950,39 @@ static void UI_BuildPage(void)
         snprintf(g_line[2], LINE_CHARS + 1, "MB%u HI%u WD%u",
                  (unsigned)s_sys.stk[DT_MB], (unsigned)s_sys.stk[DT_HIST],
                  (unsigned)s_sys.stk[DT_WDG]);
-        snprintf(g_line[3], LINE_CHARS + 1, "HP%4u/%4u V55",
+        snprintf(g_line[3], LINE_CHARS + 1, "HP%4u/%4u V56",
                  (unsigned)s_sys.heap_now, (unsigned)s_sys.heap_min);
         break;
+
+    /* ================= 第 11 页：配置自检（v56） =================
+     * 这一页只为回答一个问题："云端改的地址，到底改到哪一步了？"
+     *
+     *   R 行 = RAM 里当前生效的地址 —— OTA 真正拿去连的就是这个
+     *   F 行 = Flash 里存住的那份   —— 重启后还能回来的那个
+     *   D 行 = 编译期默认            —— esp8266_config.h 里写死的那个
+     *
+     * 判读（四行连起来看，比单看一个 IP 有用得多）：
+     *   R=D，且发过 ip= 命令 → 命令没进来（查第 5 页订阅状态 S1/S0）
+     *   R 变、F 没变、行0 显示 W → 新地址在 RAM 生效但还没落盘
+     *   行0 显示 S 后重启，R 又回到 D → 落盘没成功（配置区被擦坏）
+     *   R=F=新地址 且 OTA 还是连不上 → 不是配置的事，去查网络/服务器
+     *
+     * 行 0 的末尾那个字母就是落盘状态：S=已存好，W=还在等写（最多一个采集周期）。
+     * 上面四个接口读的都是 RAM 快照，刷屏不会碰 SPI，理由见 ota.c 里的快照注释。 */
+    case PAGE_CFG: {
+        uint8_t     st = Ota_CfgStatus();
+        const char *fs = (st == OTA_CFG_OK)    ? "OK"  :
+                         (st == OTA_CFG_EMPTY) ? "NEW" :
+                         (st == OTA_CFG_SUM)   ? "SUM" : "MAG";
+
+        /* "CFG F:OK S V56"（15 格）/ "CFG F:NEW S V56"（16 格，刚好塞满） */
+        snprintf(g_line[0], LINE_CHARS + 1, "CFG F:%s %c V56", fs,
+                 Ota_CfgDirty() ? 'W' : 'S');
+        snprintf(g_line[1], LINE_CHARS + 1, "R %s", Ota_ServerIp());
+        snprintf(g_line[2], LINE_CHARS + 1, "F %s", Ota_CfgIp());
+        snprintf(g_line[3], LINE_CHARS + 1, "D %s", Ota_ServerIpDef());
+        break;
+    }
 
     /* ================= 第 7 页：时间与 Flash ================= */
     default: {
@@ -1649,6 +1695,26 @@ static void Esp_HandleCmd(void)
         break;                                  /* 不会走到 */
 
     case MQTT_CMD_OTA:
+        /* v56：先把屏幕切到升级页。
+         * 命令是通过公网 MQTT 进来的，人可能正停在第 1 页或配置页上，
+         * 不切页就完全看不见 OTA 在跑 —— 板子明明在下载，看起来却是"没反应"。 */
+        g_force_page = PAGE_OTA;
+
+        /* 地址还没落盘就先挂起，等 Task_Hist 写完自动开始（见 Task_ESP 里那段）。
+         * 为什么不当场落盘：这个任务不能碰 W25Q64，理由见 ota.c 的注释。
+         *
+         * 这个坑很隐蔽，但一测就中：
+         *   ip=新地址 → 只改 RAM（dirty=1）
+         *   → 立刻 ota → 下载期间 Task_Hist 不写 Flash
+         *   → 升级成功重启 → 新地址没落盘 → 设备退回旧地址
+         * 屏幕上的表现是"OTA OK，但重启后 IP 又变回去了"。 */
+        if (Ota_CfgDirty()) {
+            s_ota_req      = 1;
+            s_ota_req_tick = HAL_GetTick();
+            ESP_Diag_SetResp("OTA WAIT");
+            break;
+        }
+        s_ota_req = 0;
         /* 和第 9 页按 K2 完全同一条路，不另开分支 ——
          * 两条路各写一遍，迟早有一边被改漏。 */
         ESP_Diag_SetResp("CMD OTA");
@@ -1660,7 +1726,13 @@ static void Esp_HandleCmd(void)
          * 这个任务不能碰 W25Q64，原因见 ota.c 里 Ota_SetServerIp 的注释。
          * 所以屏幕上第 9 页的地址立刻就是新的，掉电前最多有 5~10 秒
          * 还没写入 Flash（这段时间里升级照常能用，只是下次开机会退回旧值）。 */
-        if (Ota_SetServerIp(arg)) {
+        if (!strcmp(arg, "default")) {
+            /* ip=default：恢复头文件里写死的地址，顺手把配置区擦掉。
+             * 走的是同一条命令通道（MQTT 走公网，和局域网地址无关），
+             * 所以就算把地址改成了一个根本不存在的地方，也还能救回来。 */
+            Ota_CfgReset();
+            ESP_Diag_SetResp("IP DEFAULT");
+        } else if (Ota_SetServerIp(arg)) {
             ESP_Diag_SetResp("IP SET OK");
         } else {
             /* IP 格式不对（如 "1.2.3" / "256.1.1.1"）：保持原地址不动，
@@ -1693,6 +1765,22 @@ static void Task_ESP(void *arg)
         } else {
             ESP8266_MQTT_Task();
             Esp_HandleCmd();     /* v55：执行云端下发的一条命令（没有就立刻返回） */
+
+            /* v56：挂起的 ota —— 地址一落盘完就自动开始。
+             * 于是"改 IP + 立刻发 ota"只要发一次，不用盯着屏幕上那个 W 等成 S。
+             * 20 秒还没落盘成功就不再等了：那说明 W25Q64 擦写真有问题，
+             * 屏幕上留一句 CFG SAVE NG，比无限期挂着好查。 */
+            if (s_ota_req) {
+                if (!Ota_CfgDirty()) {
+                    s_ota_req = 0;
+                    ESP_Diag_SetResp("CMD OTA");
+                    Ota_Start();
+                } else if ((HAL_GetTick() - s_ota_req_tick) > 20000UL) {
+                    s_ota_req = 0;
+                    ESP_Diag_SetResp("CFG SAVE NG");
+                }
+            }
+
             Report_Service();
         }
 
@@ -1750,6 +1838,16 @@ static void Task_UI(void *arg)
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(UI_REFRESH_MS));
         s_hb[HB_UI]++;
         s_ui_wake++;                 /* v53：诊断页的唤醒计数（第 10 页 W） */
+
+        /* v56：云端点了"升级"，屏幕就切到升级页。
+         * 放在扫键之前 —— 让人先看到进度，按键逻辑一个字没动。
+         * 最多晚 250ms（这次唤醒本来就要到了），相对几秒的擦除+下载可以忽略。 */
+        if (g_force_page != 0xFF) {
+            g_page = g_force_page;
+            g_force_page = 0xFF;
+            g_disp_tick  = HAL_GetTick();
+            UI_Refresh();
+        }
 
         /* 醒来不一定真有键按着（也可能只是刷屏到点），所以先扫一次；
          * 只要键还在动作就继续 20ms 采一次 ——
@@ -2107,7 +2205,7 @@ int main(void)
   Modbus_RS485_Init();               /* PB0 方向脚，平时保持接收 */
   LCD_Init();
   LCD_Clear();
-  LCD_PrintString(0, 0, "TH+MPU+ESP v55");    /* 16 字符，正好占满一行 */
+  LCD_PrintString(0, 0, "TH+MPU+ESP v56");   /* 15 字符：正式版，含第 11 页配置自检 */
   /* v52：第 2 行报编译时刻（__DATE__/__TIME__）。
    * 这是判断"OTA 到底有没有装上新程序"最硬的证据：旧固件里没有这串字符。
    * 只显示 1.2 秒（UI_BOOT_HOLD_MS），想看清可以按住复位键多看几眼。 */
