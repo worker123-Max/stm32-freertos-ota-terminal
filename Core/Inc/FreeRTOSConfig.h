@@ -54,17 +54,43 @@
 #define configUSE_PREEMPTION                     1
 #define configSUPPORT_STATIC_ALLOCATION          1
 #define configSUPPORT_DYNAMIC_ALLOCATION         1
-/* v53：打开空闲钩子，用来统计 CPU 空闲率。
- *      vApplicationIdleHook 每 tick 被调一次，一秒内的调用次数 % 就是空闲百分比。
- *      代价是一条函数指针调用（每 tick 几微秒），换来一个能量化系统负载的数字。 */
-#define configUSE_IDLE_HOOK                      1
+/* v54：空闲钩子关掉。
+ *      v53 拿它数"每秒被调多少次"来算空闲率，这个前提是错的：空闲任务是
+ *      for(;;) 死循环，钩子一秒能被调几十万次，跟 tick 完全不成比例。
+ *      屏幕上的 IDLE 20% 就这么算歪的（算出来是几十万，塞进 uint8_t 又取模了）。
+ *      改用下面的运行时统计，见 Diag_Sample 里的注释。 */
+#define configUSE_IDLE_HOOK                      0
 #define configUSE_TICK_HOOK                      0
 #define configCPU_CLOCK_HZ                       ( SystemCoreClock )
 #define configTICK_RATE_HZ                       ((TickType_t)1000)
 #define configMAX_PRIORITIES                     ( 7 )
 #define configMINIMAL_STACK_SIZE                 ((uint16_t)128)
-#define configTOTAL_HEAP_SIZE                    ((size_t)7168)
+/* v54：7168 → 5632。
+ *      栈按实测峰值收紧后，任务栈 + TCB 的峰值需求约 4.6KB，
+ *      5.5KB 留了约 1KB 余量（以后要加队列/流缓冲区还有地方）。
+ *      这个数只能靠"实测峰值"来定，拍脑袋定小了 xTaskCreate 会静默失败。 */
+#define configTOTAL_HEAP_SIZE                    ((size_t)5632)
 #define configMAX_TASK_NAME_LEN                  ( 16 )
+
+/* v54：运行时统计 —— 每个任务真实占了多少 CPU。
+ *
+ * 时基用 Cortex-M3 自带的 DWT 周期计数器（内核时钟 72MHz，32 位，
+ * 约 59.6 秒回绕一次）。内核在每次任务切换时读它一次，把"这一段跑了
+ * 多少周期"累加到刚被切下去的那个任务名下，所以 IDLE 任务也有一份计数。
+ *
+ * 于是：空闲率 = IDLE 的周期增量 ÷ 同一段时间的总周期增量。
+ * 这是 FreeRTOS 官方支持的做法，不是自己凑出来的经验公式。
+ *
+ * 代价：每个任务 TCB 多 4 字节计数器；configUSE_TRACE_FACILITY 又给
+ *       每个 TCB 加 8 字节（任务编号），总共约 60 字节 RAM。
+ * 拉起时间：vTaskStartScheduler() 里会自己调一次 portCONFIGURE_...。 */
+#define configGENERATE_RUN_TIME_STATS            1
+#define configUSE_TRACE_FACILITY                 1
+extern void     RunTime_Init(void);
+extern uint32_t RunTime_GetCounter(void);
+#define portCONFIGURE_TIMER_FOR_RUN_TIME_STATS() RunTime_Init()
+#define portGET_RUN_TIME_COUNTER_VALUE()         RunTime_GetCounter()
+
 #define configUSE_16_BIT_TICKS                   0
 #define configUSE_MUTEXES                        1
 #define configQUEUE_REGISTRY_SIZE                8
