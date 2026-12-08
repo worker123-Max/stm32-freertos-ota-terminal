@@ -474,9 +474,143 @@ static void handle_byte(uint8_t ch)
  * 八、对外接口
  * ===================================================================== */
 
+/* =====================================================================
+ * 五、OTA 服务器地址：编译期默认值 + W25Q64 可覆盖（v55）
+ * ---------------------------------------------------------------------
+ * 编译期默认值来自 esp8266_config.h；开机时如果配置扇区里存过一份，
+ * 就用存的那份盖掉它。
+ *
+ * 为什么值得专门做这件事
+ * ----------------------
+ * 地址写死在头文件里，意味着电脑 IP 一变就得：改头文件 → 重编译 →
+ * 插 ST-Link 烧一遍。"远程升级"因此只在"IP 恰好没变"时成立，
+ * 一换热点就退回插线时代 —— 这是整套 OTA 里最后一个硬依赖。
+ * 现在改成：云端发一句 ip=192.168.1.100，设备写进 Flash 立刻生效。
+ * ===================================================================== */
+
+static char     s_srv_ip[16] = OTA_SERVER_IP;
+static uint16_t s_srv_port   = OTA_SERVER_PORT;
+static uint8_t  s_srv_b[4];              /* 当前地址的 4 个字节，落盘时用 */
+/* 1 = RAM 里已经是新地址、但还没写进 Flash。
+ * 为什么要有这个中间状态，见 Ota_SaveCfg() 的注释。 */
+static volatile uint8_t s_cfg_dirty;
+
+/* 前 n 字节累加，用来发现"擦到一半断电"留下的半截数据。
+ * 不用 CRC32：这里只有 10 个字节，累加已经够，还省一段代码。 */
+static uint16_t Cfg_Sum(const uint8_t *p, uint16_t n)
+{
+    uint16_t s = 0x5A5A;
+    for (uint16_t i = 0; i < n; i++) s = (uint16_t)(s + p[i]);
+    return s;
+}
+
+/* "192.168.1.100" → {192,168,1,100}。返回 1=合法。
+ * 逐字符判，不用 strtok：库函数在 Flash 上会多占几百字节，
+ * 而且这里还要挡住 "1.2.3.4.5"、"1..2.3"、"256.1.1.1" 这些脏输入。 */
+static uint8_t Ip_Parse(const char *s, uint8_t out[4])
+{
+    uint16_t v = 0;
+    uint8_t  seg = 0, digits = 0, i;
+
+    for (i = 0; s[i]; i++) {
+        char c = s[i];
+        if (c >= '0' && c <= '9') {
+            v = (uint16_t)(v * 10 + (uint16_t)(c - '0'));
+            if (++digits > 3 || v > 255) return 0;
+        } else if (c == '.' && digits > 0 && seg < 3) {
+            out[seg++] = (uint8_t)v;
+            v = 0; digits = 0;
+        } else {
+            return 0;                     /* 出现别的字符一律不收 */
+        }
+    }
+    if (digits == 0 || seg != 3) return 0;
+    out[3] = (uint8_t)v;
+    return 1;
+}
+
+/* 开机读一次：Flash 里存过就覆盖默认值。返回 1=用了存过的配置 */
+uint8_t Ota_LoadCfg(void)
+{
+    SysCfg c;
+
+    if (W25Q64_Read(CFG_OFF, (uint8_t *)&c, sizeof c) != (int)sizeof c) return 0;
+    if (c.magic != CFG_MAGIC) return 0;
+    if (c.sum != Cfg_Sum((const uint8_t *)&c, 10)) return 0;
+    if ((c.ip[0] | c.ip[1] | c.ip[2] | c.ip[3]) == 0) return 0;   /* 全 0 = 没存过 */
+
+    snprintf(s_srv_ip, sizeof s_srv_ip, "%u.%u.%u.%u",
+             (unsigned)c.ip[0], (unsigned)c.ip[1],
+             (unsigned)c.ip[2], (unsigned)c.ip[3]);
+    s_srv_b[0] = c.ip[0]; s_srv_b[1] = c.ip[1];
+    s_srv_b[2] = c.ip[2]; s_srv_b[3] = c.ip[3];
+    if (c.port) s_srv_port = c.port;
+    return 1;
+}
+
+const char *Ota_ServerIp(void)   { return s_srv_ip;  }
+uint16_t    Ota_ServerPort(void) { return s_srv_port; }
+
+/* 改地址：只校验并改 RAM 里的值，**不碰 Flash**。
+ * 返回 1=已生效，0=IP 格式不对（此时保持原地址不动）。
+ *
+ * 为什么不在这一步直接写 Flash
+ * ------------------------------
+ * W25Q64 的 SPI 总线是"一次只能一个人说话"的。这个系统里有两个任务会
+ * 碰它：Task_Hist（每 5/10 秒存一条历史）和 OTA 下载（Task_ESP 里跑）。
+ * 两者已经靠"下载期间历史任务不写"天然错开。
+ *
+ * 如果这里（跑在 Task_ESP，优先级 4）直接擦扇区，就可能正好插在
+ * Task_Hist 写页的中途：页编程指令已经发出、还在等芯片忙完，这时另一条
+ * 指令进总线 —— 那一页数据全废，而且不像"写失败"那样有返回值，
+ * 是**悄悄坏掉**。
+ *
+ * 所以擦写这一步交给 Task_Hist 调用 Ota_SaveCfg()，让"写 Flash 的人"
+ * 始终只有一个。代价是新地址最多晚一个采集周期（5~10 秒）才落盘，
+ * 但这段时间里它已经在 RAM 里生效了，升级照用不误。 */
+uint8_t Ota_SetServerIp(const char *ip)
+{
+    uint8_t q[4];
+
+    if (!Ip_Parse(ip, q)) return 0;
+
+    snprintf(s_srv_ip, sizeof s_srv_ip, "%u.%u.%u.%u",
+             (unsigned)q[0], (unsigned)q[1], (unsigned)q[2], (unsigned)q[3]);
+    s_srv_b[0] = q[0]; s_srv_b[1] = q[1];
+    s_srv_b[2] = q[2]; s_srv_b[3] = q[3];
+    s_cfg_dirty = 1;
+    return 1;
+}
+
+/* 把 RAM 里的地址落盘。由 Task_Hist 每轮调一次，没有要存的就立刻返回。
+ *
+ * 返回 1=写成功  0=写失败（下次还会重试）  2=没有要写的 */
+uint8_t Ota_SaveCfg(void)
+{
+    SysCfg c;
+
+    if (!s_cfg_dirty) return 2;
+
+    memset(&c, 0, sizeof c);
+    c.magic = CFG_MAGIC;
+    c.ip[0] = s_srv_b[0]; c.ip[1] = s_srv_b[1];
+    c.ip[2] = s_srv_b[2]; c.ip[3] = s_srv_b[3];
+    c.port  = s_srv_port;
+    c.sum   = Cfg_Sum((const uint8_t *)&c, 10);
+
+    if (W25Q64_SectorErase(CFG_OFF / 4096UL) != 4096) return 0;
+    if (W25Q64_Write(CFG_OFF, (uint8_t *)&c, sizeof c) != (int)sizeof c) return 0;
+
+    s_cfg_dirty = 0;        /* 只有真的写成功才清标记，否则下轮重试 */
+    return 1;
+}
+
 void Ota_Init(void)
 {
     OtaCtrl c;
+
+    /* v55：先读可配置项，再干别的 —— 后面 ST_CONNECT 直接用 s_srv_ip */
+    (void)Ota_LoadCfg();
 
     if (W25Q64_Read(OTA_CTRL_OFF, (uint8_t *)&c, sizeof c) == (int)sizeof c
         && c.magic == OTA_MAGIC) {
@@ -681,7 +815,7 @@ void Ota_Poll(void)
                 char cmd[64];
                 snprintf(cmd, sizeof cmd,
                          "AT+CIPSTART=\"TCP\",\"%s\",%u\r\n",
-                         OTA_SERVER_IP, (unsigned)OTA_SERVER_PORT);
+                         s_srv_ip, (unsigned)s_srv_port);
                 send_str(cmd);
             }
         }
@@ -705,7 +839,7 @@ void Ota_Poll(void)
                          "Host: %s\r\n"
                          "User-Agent: stm32-ota\r\n"
                          "\r\n",
-                         OTA_HTTP_PATH, OTA_SERVER_IP);
+                         OTA_HTTP_PATH, s_srv_ip);
 
             st_enter(ST_PROMPT);
             snprintf(cmd, sizeof cmd, "AT+CIPSEND=%u\r\n", (unsigned)s_req_len);

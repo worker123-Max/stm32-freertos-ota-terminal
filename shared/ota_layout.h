@@ -38,8 +38,32 @@ typedef char OtaLayout_Check[(APP_BASE + APP_SIZE == FLASH_END) ? 1 : -1];
 #define OTA_HIST_OFF        0x000000UL                /* 扇区 0~1：历史数据 */
 #define OTA_TEST_OFF        0x002000UL                /* 扇区 2  ：自检擦除用 */
 #define OTA_CTRL_OFF        0x003000UL                /* 扇区 3  ：控制块 */
-#define OTA_IMG_OFF         0x004000UL                /* 扇区 4 起：固件镜像 */
+#define OTA_IMG_OFF         0x004000UL                /* 扇区 4~15：固件镜像（48KB） */
 #define OTA_IMG_MAX         APP_SIZE                  /* 镜像区最大 = App 区大小 */
+
+/* v55：可配置项的存放扇区。
+ *
+ * 为什么另开一个扇区、不塞在扇区 3 的空位上
+ * ------------------------------------------------
+ * 扇区 3 只用掉前 32 个字节，后面 4064 字节看着是空的，但 NOR Flash
+ * 改一个字节也得整扇区擦除 —— 一擦就把 OTA 控制块一起擦没了。
+ * 控制块是"掉电后还能不能恢复"的唯一凭据，绝不能为了存一个 IP
+ * 让它承担被误擦的风险。
+ *
+ * 镜像区只用到扇区 4~15（48KB），扇区 16 往后全是空的，正好拿来用。 */
+#define CFG_OFF             0x010000UL                /* 扇区 16：系统配置 4KB */
+
+/* ---------------- 系统配置块 ---------------- */
+#define CFG_MAGIC           0x31474643UL              /* "CFG1"（小端读出来） */
+
+typedef struct {
+    uint32_t magic;      /* 0 = CFG_MAGIC，不匹配就整块作废 */
+    uint8_t  ip[4];      /* 4 = OTA 服务器 IPv4，全 0 表示"用编译期默认值" */
+    uint16_t port;       /* 8 = OTA 服务器端口 */
+    uint16_t sum;        /* 10 = 前 10 字节的校验和（防半写坏数据被当真） */
+} SysCfg;                /* 12 字节 */
+
+typedef char SysCfg_SizeCheck[(sizeof(SysCfg) == 12) ? 1 : -1];
 
 /* ---------------- 控制块 ---------------- */
 /* 32 字节，正好对齐，读一次就是一条记录。

@@ -754,7 +754,10 @@ static void UI_BuildPage(void)
                  s_diag.cur_state, (unsigned)s_diag.retry_cnt);
         snprintf(g_line[1], LINE_CHARS + 1, "A%d W%d T%d M%d",
                  s_diag.at_ok, s_diag.wifi_ok, s_diag.tcp_ok, s_diag.mqtt_ok);
-        snprintf(g_line[2], LINE_CHARS + 1, "RSP:%.11s", s_diag.last_resp);
+        /* v55：前面加 S（SUBACK）—— "命令发了没反应"时第一件事就看它：
+         * S0 说明压根没订上，云端发什么都到不了板子。 */
+        snprintf(g_line[2], LINE_CHARS + 1, "S%d RSP:%.8s",
+                 s_diag.sub_ok, s_diag.last_resp);
         /* v35：RC（CONNACK 返回码）从第 4 页挪到这儿，给水位快照腾地方。
          * 0=连上，4=密码错，5=未授权，-1=还没收到 */
         if (s_diag.scan_done == 0)
@@ -864,7 +867,7 @@ static void UI_BuildPage(void)
                      (unsigned long)Ota_RecvBytes(),
                      (unsigned long)Ota_TotalBytes());
             snprintf(g_line[2], LINE_CHARS + 1, "K2=CANCEL");
-            snprintf(g_line[3], LINE_CHARS + 1, "%s", OTA_SERVER_IP);
+            snprintf(g_line[3], LINE_CHARS + 1, "%s", Ota_ServerIp());
 
         } else if (st == OTA_S_OK) {
             snprintf(g_line[0], LINE_CHARS + 1, "OTA OK 100%%");
@@ -879,7 +882,7 @@ static void UI_BuildPage(void)
             snprintf(g_line[0], LINE_CHARS + 1, "OTA FAIL");
             snprintf(g_line[1], LINE_CHARS + 1, "%.15s", Ota_ErrText(Ota_Error()));
             snprintf(g_line[2], LINE_CHARS + 1, "K2=RETRY %u",
-                     (unsigned)OTA_SERVER_PORT);
+                     (unsigned)Ota_ServerPort());
 
             /* 第 4 行：优先显示服务器真正回了什么。
              * 以前这里固定显示 IP:端口，而且格式串是 "%.11s:%u" ——
@@ -890,18 +893,18 @@ static void UI_BuildPage(void)
             if (echo[0]) {
                 snprintf(g_line[3], LINE_CHARS + 1, "%.15s", echo);
             } else {
-                snprintf(g_line[3], LINE_CHARS + 1, "%s", OTA_SERVER_IP);
+                snprintf(g_line[3], LINE_CHARS + 1, "%s", Ota_ServerIp());
             }
 
         } else {
             /* v52：把版本号挂在"待机"行上 —— 板上是不是新程序，翻到这页
              * 不用按键就能看出来（旧版只显示 "OTA READY"，没有 v52）。 */
-            snprintf(g_line[0], LINE_CHARS + 1, "OTA READY v54");
+            snprintf(g_line[0], LINE_CHARS + 1, "OTA READY v55");
             snprintf(g_line[1], LINE_CHARS + 1, "LAST VER %lu",
                      (unsigned long)Ota_PendingVersion());
             snprintf(g_line[2], LINE_CHARS + 1, "K2=START %u",
-                     (unsigned)OTA_SERVER_PORT);
-            snprintf(g_line[3], LINE_CHARS + 1, "%s", OTA_SERVER_IP);
+                     (unsigned)Ota_ServerPort());
+            snprintf(g_line[3], LINE_CHARS + 1, "%s", Ota_ServerIp());
         }
         break;
     }
@@ -931,7 +934,7 @@ static void UI_BuildPage(void)
         snprintf(g_line[2], LINE_CHARS + 1, "MB%u HI%u WD%u",
                  (unsigned)s_sys.stk[DT_MB], (unsigned)s_sys.stk[DT_HIST],
                  (unsigned)s_sys.stk[DT_WDG]);
-        snprintf(g_line[3], LINE_CHARS + 1, "HP%4u/%4u V54",
+        snprintf(g_line[3], LINE_CHARS + 1, "HP%4u/%4u V55",
                  (unsigned)s_sys.heap_now, (unsigned)s_sys.heap_min);
         break;
 
@@ -1610,6 +1613,67 @@ static void Task_WDG(void *arg)
 /* ---- 任务 1：ESP 联网（优先级 4，10ms 一轮） ----
  * 状态机本身不阻塞，每次只推进一小步：发一条指令，或者看看应答到了没。
  * 放最高优先级是因为串口那 512 字节缓冲区太小，必须及时抽干。 */
+/* =====================================================================
+ * v55：执行云端下发的命令
+ * ---------------------------------------------------------------------
+ * 命令的"收"发生在 esp8266_mqtt.c 的字节解析里（只登记，不执行），
+ * 这里负责"做"。分开的理由很实在：
+ *
+ *   ① 改 IP 要擦 W25Q64，最长卡 400ms。在收包现场做，那 400ms 里
+ *      串口中断还在往环形缓冲里灌数据，一满就丢字节、数据流错位。
+ *   ② 重启更不能在半截解析里做。
+ *
+ * 所以判断顺序是"先问忙不忙，再把命令取走"：
+ * 反过来写就把命令吞了 —— 取出来一检查发现忙，又不执行，
+ * 那条命令就永久消失了，用户还以为设备没反应。
+ * ===================================================================== */
+static void Esp_HandleCmd(void)
+{
+    char    arg[20];
+    uint8_t cmd;
+
+    /* 正在跟 ESP 收发（等 '>' / 等 SEND OK / 等 CONNACK）就先不动。
+     * 命令躺在单槽里，下一轮 10ms 后再来 —— 不会丢。 */
+    if (ESP8266_MQTT_Busy()) return;
+
+    cmd = MQTT_TakeCmd(arg, sizeof arg);
+
+    switch (cmd) {
+    case MQTT_CMD_REBOOT:
+        /* 先让串口把最后几字节吐完再复位。
+         * 115200 下 320 字节的发送缓冲约需 28ms，给 40ms 足够；
+         * 否则"重启"这条命令的应答还没出去，人就以为它没收到。 */
+        ESP_Diag_SetResp("CMD REBOOT");
+        vTaskDelay(pdMS_TO_TICKS(40));
+        NVIC_SystemReset();
+        break;                                  /* 不会走到 */
+
+    case MQTT_CMD_OTA:
+        /* 和第 9 页按 K2 完全同一条路，不另开分支 ——
+         * 两条路各写一遍，迟早有一边被改漏。 */
+        ESP_Diag_SetResp("CMD OTA");
+        Ota_Start();
+        break;
+
+    case MQTT_CMD_SETIP:
+        /* 立刻校验并生效（RAM），擦 Flash 落盘这一步交给 Task_Hist ——
+         * 这个任务不能碰 W25Q64，原因见 ota.c 里 Ota_SetServerIp 的注释。
+         * 所以屏幕上第 9 页的地址立刻就是新的，掉电前最多有 5~10 秒
+         * 还没写入 Flash（这段时间里升级照常能用，只是下次开机会退回旧值）。 */
+        if (Ota_SetServerIp(arg)) {
+            ESP_Diag_SetResp("IP SET OK");
+        } else {
+            /* IP 格式不对（如 "1.2.3" / "256.1.1.1"）：保持原地址不动，
+             * 第 9 页还是老 IP —— 这就是"没生效"的现场证据。 */
+            ESP_Diag_SetResp("IP BAD");
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
 static void Task_ESP(void *arg)
 {
     (void)arg;
@@ -1628,6 +1692,7 @@ static void Task_ESP(void *arg)
             Ota_Poll();
         } else {
             ESP8266_MQTT_Task();
+            Esp_HandleCmd();     /* v55：执行云端下发的一条命令（没有就立刻返回） */
             Report_Service();
         }
 
@@ -1891,6 +1956,15 @@ static void Task_Hist(void *arg)
     for (;;) {
         s_hb[HB_HIST]++;         /* v49：心跳（这一轮开始干活了） */
 
+        /* v55：把云端改过的 OTA 服务器地址落盘。
+         *
+         * 放这里而不是 ESP 任务：整个系统只有本任务和 OTA 下载会碰 W25Q64，
+         * 而 OTA 下载期间本任务本来就不写 Flash —— 两个"写手"天然错开。
+         * 若让 ESP 任务（优先级 4）去擦扇区，很可能正好插在本任务写页的
+         * 中途，两个任务同时驱动 SPI，那一页会悄悄坏掉，且没有返回值可查。
+         * 没有待写内容时这个调用只做一次布尔判断，代价可以忽略。 */
+        (void)Ota_SaveCfg();
+
         /* v43：先定时间戳、再采集，这样 ts 就是"这一拍的目标时刻"，
          * 采集本身花掉的时间不会算进下一条。 */
         ts = g_clock_valid ? Clock_Unix() : 0;
@@ -2033,7 +2107,7 @@ int main(void)
   Modbus_RS485_Init();               /* PB0 方向脚，平时保持接收 */
   LCD_Init();
   LCD_Clear();
-  LCD_PrintString(0, 0, "TH+MPU+ESP v54");    /* 16 字符，正好占满一行 */
+  LCD_PrintString(0, 0, "TH+MPU+ESP v55");    /* 16 字符，正好占满一行 */
   /* v52：第 2 行报编译时刻（__DATE__/__TIME__）。
    * 这是判断"OTA 到底有没有装上新程序"最硬的证据：旧固件里没有这串字符。
    * 只显示 1.2 秒（UI_BOOT_HOLD_MS），想看清可以按住复位键多看几眼。 */
