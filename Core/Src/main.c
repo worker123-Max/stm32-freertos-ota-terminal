@@ -350,6 +350,10 @@ typedef struct {
 static KeyCtx g_key1 = {!KEY_PRESSED, !KEY_PRESSED, 0, 0, 0};
 static KeyCtx g_key2 = {!KEY_PRESSED, !KEY_PRESSED, 0, 0, 0};
 
+/* v52：UI 任务的句柄。中断里靠它把"有键按下了"这个消息送给 UI 任务。
+ * 在 xTaskCreate 时填进来，初始化之前是 NULL（中断里会判空）。 */
+static TaskHandle_t s_ui_task = NULL;
+
 /* 返回 0=没动作 1=刚按下 2=按住连发（只有 allow_repeat=1 才会返回 2） */
 static uint8_t Key_Read(KeyCtx *k, GPIO_TypeDef *port, uint16_t pin, uint8_t allow_repeat)
 {
@@ -381,6 +385,44 @@ static uint8_t Key_Read(KeyCtx *k, GPIO_TypeDef *port, uint16_t pin, uint8_t all
         return 2;
     }
     return 0;
+}
+
+/* v52：这个键还"有事"吗 —— 按着，或者刚刚松开（电平还在抖）。
+ * UI 任务靠它决定要不要继续 20ms 采下去：
+ *   有事 → 继续采，把消抖、连发、松开都读干净
+ *   没事 → 回去睡，不再空转
+ * 注意松开后还要再采 40ms：以免"稳定地松开"那一次没读到，
+ * 下一个键按下时 ctx 里还留着"按着"的旧状态。 */
+static uint8_t Key_Busy(KeyCtx *k, GPIO_TypeDef *port, uint16_t pin)
+{
+    uint8_t raw = (HAL_GPIO_ReadPin(port, pin) == GPIO_PIN_RESET) ? 0 : 1;
+
+    if (raw == KEY_PRESSED)                return 1;   /* 正按着 */
+    if ((HAL_GetTick() - k->t_edge) < 40)  return 1;   /* 刚松手，再稳一会儿 */
+    return 0;
+}
+
+/* =====================================================================
+ * v52：按键中断回调（由 stm32f1xx_it.c 的 EXTI 处理函数转进来）
+ * ---------------------------------------------------------------------
+ * 中断里只做一件事：叫醒 UI 任务。不解析、不消抖、不刷屏 ——
+ * 那些都在任务上下文里做，中断待得越短，系统越稳。
+ *
+ * 为什么用任务通知而不是信号量：
+ *   每个任务自带一个 4 字节的通知值，用它是零额外内存；
+ *   而创建一个二值信号量要 80 多字节控制块，还得从 7KB 堆里分。
+ * ===================================================================== */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    BaseType_t woken = pdFALSE;
+
+    /* 只认这两个键；别的引脚万一也开了中断，别乱叫醒 UI 任务 */
+    if (GPIO_Pin != KEY1_PIN && GPIO_Pin != KEY2_PIN) return;
+
+    if (s_ui_task != NULL) {
+        vTaskNotifyGiveFromISR(s_ui_task, &woken);
+        portYIELD_FROM_ISR(woken);     /* 如果 UI 优先级比当前高，立刻切过去 */
+    }
 }
 
 /* 把 ×100 的整数拼成 "23.5" / "-5.2"，固定 1 位小数，四舍五入。
@@ -1627,7 +1669,7 @@ static void App_CreateTasks(void)
 {
     xTaskCreate(Task_ESP,    "ESP",  384, NULL, 4, NULL);
     xTaskCreate(Task_Modbus, "MB",   192, NULL, 3, NULL);
-    xTaskCreate(Task_UI,     "UI",   320, NULL, 2, NULL);
+    xTaskCreate(Task_UI,     "UI",   320, NULL, 2, &s_ui_task);
     xTaskCreate(Task_Hist,   "HIST", 176, NULL, 1, NULL);
     /* v49：看门狗任务，优先级 0（最低）。
      * 栈 128 字 = 512 字节就够：它只做几次减法比较，不调 printf。

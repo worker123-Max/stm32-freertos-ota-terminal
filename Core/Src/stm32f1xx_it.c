@@ -175,4 +175,23 @@ void TIM4_IRQHandler(void)
 
 /* USER CODE BEGIN 1 */
 
+/* v52：两条按键中断线。
+ *
+ * 这里只做一件事：把中断转交给 HAL，HAL 清标志后回调
+ * HAL_GPIO_EXTI_Callback()（实现在 main.c）。
+ * 业务处理一律不放在这里 —— 中断里待得越久，别的中断越容易被拖。
+ *
+ * 为什么需要两个函数：STM32F1 的 EXTI 线是按编号分组的，
+ * 线 0~4 各自一条、5~9 共用一条、10~15 共用一条。
+ * PA8 落在 5~9 这组，PB13 落在 10~15 这组，所以要写两份。 */
+void EXTI9_5_IRQHandler(void)
+{
+  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_8);      /* KEY2 (PA8) */
+}
+
+void EXTI15_10_IRQHandler(void)
+{
+  HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_13);     /* KEY1 (PB13) */
+}
+
 /* USER CODE END 1 */
