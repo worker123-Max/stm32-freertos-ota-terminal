@@ -317,7 +317,8 @@ static uint8_t  g_flash_test    = 0xFF; /* v39：上电自检结果，0=通过 *
 #define PAGE_TIME   6
 #define PAGE_WAVE   7
 #define PAGE_OTA    8     /* v50：固件升级页 */
-#define UI_PAGES    9
+#define PAGE_RTOS   9     /* v53：系统诊断页（CPU 空闲率 / 栈水位 / 堆） */
+#define UI_PAGES    10
 
 #define UI_LINES    4
 #define LINE_CHARS  16
@@ -357,9 +358,53 @@ typedef struct {
 static KeyCtx g_key1 = {!KEY_PRESSED, !KEY_PRESSED, 0, 0, 0};
 static KeyCtx g_key2 = {!KEY_PRESSED, !KEY_PRESSED, 0, 0, 0};
 
-/* v52：UI 任务的句柄。中断里靠它把"有键按下了"这个消息送给 UI 任务。
- * 在 xTaskCreate 时填进来，初始化之前是 NULL（中断里会判空）。 */
-static TaskHandle_t s_ui_task = NULL;
+/* =====================================================================
+ * v53：诊断页的取数表
+ * ---------------------------------------------------------------------
+ * 五个任务的句柄必须在 xTaskCreate 时回填 —— 没有句柄就没法查它还剩多少栈。
+ * 下标顺序固定，跟下面的常量表一一对应，不能乱改：
+ *     0=ESP  1=MB(Modbus)  2=UI  3=HIST  4=WDG
+ *
+ * 这套编号跟看门狗那边的 HB_* 是两回事（HB_* 只有四个、且只管心跳），
+ * 故意不复用：那边将来增删任务，不会连带把诊断页的数字错位。
+ * ===================================================================== */
+#define DT_ESP    0
+#define DT_MB     1
+#define DT_UI     2
+#define DT_HIST   3
+#define DT_WDG    4
+#define DT_NUM    5
+
+static TaskHandle_t s_task_h[DT_NUM];
+
+/* 各任务的栈大小（单位 word，×4 得字节）。这里是唯一定义处 ——
+ * xTaskCreate 直接从这里取值，所以不会再出现"表和实际不一致"。
+ * 顺序必须跟上面的 DT_* 下标一一对应，增删任务时一起改。 */
+static const uint16_t s_task_words[DT_NUM] = { 384, 192, 320, 176, 128 };
+
+/* UI 任务的句柄单独起个名字：中断回调里用的就是它。
+ * 实际上就是 s_task_h[2]，写个短名字让回调那几行好读。 */
+#define s_ui_task   (s_task_h[DT_UI])
+
+/* 空闲计数器：vApplicationIdleHook 每 tick 加一。
+ * tick 配的是 1000Hz，所以一秒内的增量 = 空闲了多少毫秒。 */
+static volatile uint32_t s_idle_cnt;
+
+/* UI 任务的"从睡到醒"次数。
+ * 改造前是 vTaskDelay(20)，恒为 50 次/秒；改造后空闲时约 4 次/秒，
+ * 按键那一刻才会冲上去 —— 这两个数一比，就是对改造效果最直接的证明。 */
+static volatile uint32_t s_ui_wake;
+
+/* 每秒采样一次的结果。UI 只读这一份，不直接读计数器，
+ * 免得读到"算了一半"的中间值。 */
+typedef struct {
+    uint8_t  idle_pct;      /* 空闲任务占比 %（100 = CPU 全闲） */
+    uint8_t  wake_ps;       /* UI 每秒唤醒次数 */
+    uint16_t stk[DT_NUM];   /* 各任务历史最少剩余栈（word） */
+    uint16_t heap_now;      /* 当前堆剩余（字节） */
+    uint16_t heap_min;      /* 上电以来堆的最低值（字节） */
+} SysStat;
+static SysStat s_sys = { 0, 0, { 0, 0, 0, 0, 0 }, 0, 0 };
 
 /* 返回 0=没动作 1=刚按下 2=按住连发（只有 allow_repeat=1 才会返回 2） */
 static uint8_t Key_Read(KeyCtx *k, GPIO_TypeDef *port, uint16_t pin, uint8_t allow_repeat)
@@ -474,6 +519,79 @@ static void BootStamp(char *buf, int size)
     if (dd[0] == ' ') dd[0] = '0';                  /* " 8" → "08" */
 
     snprintf(buf, size, "B%02u-%s %.5s", m, dd, t); /* %.5s = "12:25" */
+}
+
+/* =====================================================================
+ * v53：系统诊断的两块测量代码
+ * ===================================================================== */
+
+/* ---------- ① 空闲钩子：数"CPU 闲了多少毫秒" ----------
+ *
+ * FreeRTOS 在空闲任务的循环里每 tick 调这个函数一次。tick 配的是 1000Hz，
+ * 所以一秒内它被调了多少次，就等于 CPU 空闲了多少毫秒 —— 除以 1000
+ * 就是空闲率。这是最省事的 CPU 占用测量法，不用跑 Tracealyzer。
+ *
+ * 三条铁规矩（违反了系统会"看着像死机"）：
+ *   ① 不能阻塞 —— 不能 vTaskDelay、不能等信号量；
+ *   ② 不能调任何会阻塞的 API；
+ *   ③ 越短越好。空闲任务是被所有人抢占的最低优先级任务，
+ *      它卡住不影响别人，但会让空闲率统计失真、低功耗进不去。
+ * 所以这里只做一件事：加一。
+ *
+ * 名字和签名不能改：FreeRTOS 端口层是按符号直接调用它的。 */
+void vApplicationIdleHook(void)
+{
+    s_idle_cnt++;
+}
+
+/* ---------- ② 每秒采一次样：算好诊断页要的五个数 ----------
+ *
+ * 为什么用"实际 tick 差"当分母，而不是硬按 1000ms 算：
+ *   调用它的看门狗任务是优先级 0（最低），随时会被别人抢占，
+ *   实际间隔可能是 1000~1200ms。按 1000 算会把空闲率算虚高，
+ *   用真实差值算就与抖动无关。
+ *
+ * 栈水位单位是 word（4 字节）：屏幕上的数 ×4 才是字节。
+ * 屏幕上不乘 4，是为了能用 3 位数字塞进那 16 格。 */
+static void Diag_Sample(void)
+{
+    static uint32_t t_last    = 0;
+    static uint32_t idle_last = 0;
+    static uint32_t wake_last = 0;
+
+    uint32_t now  = HAL_GetTick();
+    uint32_t dt, idle, wake, i;
+
+    /* 还没到一秒就走人。这个函数每 200ms 被叫一次，其中 4 次是空跑，
+     * 空跑代价就是比一次 tick —— 可以忽略。 */
+    if ((now - t_last) < 1000U) return;
+
+    dt     = now - t_last;
+    t_last = now;
+
+    idle = s_idle_cnt - idle_last;   idle_last = s_idle_cnt;
+    wake = s_ui_wake  - wake_last;   wake_last = s_ui_wake;
+
+    /* idle 个 tick ≈ 空闲了 idle 毫秒，除以 dt 得占比 */
+    s_sys.idle_pct = (uint8_t)((idle * 100U) / dt);
+    if (s_sys.idle_pct > 100U) s_sys.idle_pct = 100U;
+
+    /* 每秒唤醒次数。屏幕上只留 2 位，按住键连发时可能超过 99，截住 */
+    s_sys.wake_ps = (uint8_t)((wake * 1000U) / dt);
+    if (s_sys.wake_ps > 99U) s_sys.wake_ps = 99U;
+
+    /* 各任务历史最少剩余栈。返回值单位 word；任务还没建出来（句柄空）
+     * 就跳过，保持上一次的值，免得屏幕上突然冒个 0 让人以为溢出了。 */
+    for (i = 0; i < DT_NUM; i++) {
+        if (s_task_h[i] != NULL) {
+            s_sys.stk[i] = (uint16_t)uxTaskGetStackHighWaterMark(s_task_h[i]);
+        }
+    }
+
+    /* 堆：当前剩余 / 上电以来最低。最低值一路逼近 0 说明 xTaskCreate
+     * 随时会静默失败 —— 那正是最该提前发现、又最难现场复现的隐患。 */
+    s_sys.heap_now = (uint16_t)xPortGetFreeHeapSize();
+    s_sys.heap_min = (uint16_t)xPortGetMinimumEverFreeHeapSize();
 }
 
 /* 湿度：×100 的整数四舍五入成整数百分比 */
@@ -723,7 +841,7 @@ static void UI_BuildPage(void)
         } else {
             /* v52：把版本号挂在"待机"行上 —— 板上是不是新程序，翻到这页
              * 不用按键就能看出来（旧版只显示 "OTA READY"，没有 v52）。 */
-            snprintf(g_line[0], LINE_CHARS + 1, "OTA READY v52");
+            snprintf(g_line[0], LINE_CHARS + 1, "OTA READY v53");
             snprintf(g_line[1], LINE_CHARS + 1, "LAST VER %lu",
                      (unsigned long)Ota_PendingVersion());
             snprintf(g_line[2], LINE_CHARS + 1, "K2=START %u",
@@ -732,6 +850,33 @@ static void UI_BuildPage(void)
         }
         break;
     }
+
+    /* ================= 第 10 页：系统诊断（v53） =================
+     * 这一页不看传感器，看"系统自己有多累"。四行四个主题：
+     *
+     *   IDLE  空闲任务占比。100% = CPU 全闲；掉到 70 以下要留意谁在吃时间
+     *   W     UI 任务每秒从"睡"到"醒"的次数。这是 v52 改造的验收指标 ——
+     *         改造前 vTaskDelay(20) 恒定 50；改造后应有 4，
+     *         按住键不放时会冲到几十，松手又掉回来
+     *   STK   各任务历史最少剩余栈（word，×4 才是字节）。
+     *         ESP / UI / MB(Modbus) / HS(Hist) / G(WDG，G 是 Guard)
+     *         哪个数最小，哪个就是下一个可以砍栈的对象
+     *   HP    堆：当前剩余 / 上电以来最低（字节）。
+     *         最低值一路逼近 0 说明 xTaskCreate 随时会静默失败
+     *
+     * 屏幕只有 16 格 × 4 行，所以用了缩写；对应关系就写在上面。
+     * 所有数字由 Diag_Sample() 每秒更新一次，这里只负责摆上去。 */
+    case PAGE_RTOS:
+        snprintf(g_line[0], LINE_CHARS + 1, "IDLE%3u%% W%2u/s",
+                 (unsigned)s_sys.idle_pct, (unsigned)s_sys.wake_ps);
+        snprintf(g_line[1], LINE_CHARS + 1, "STK ESP%u UI%u",
+                 (unsigned)s_sys.stk[DT_ESP], (unsigned)s_sys.stk[DT_UI]);
+        snprintf(g_line[2], LINE_CHARS + 1, "MB%u HS%u G%u",
+                 (unsigned)s_sys.stk[DT_MB], (unsigned)s_sys.stk[DT_HIST],
+                 (unsigned)s_sys.stk[DT_WDG]);
+        snprintf(g_line[3], LINE_CHARS + 1, "HP%4u/%4u V53",
+                 (unsigned)s_sys.heap_now, (unsigned)s_sys.heap_min);
+        break;
 
     /* ================= 第 7 页：时间与 Flash ================= */
     default: {
@@ -1392,6 +1537,12 @@ static void Task_WDG(void *arg)
 
         if (all_alive) Wdg_Feed();               /* 有一个没动静就不喂，等它复位 */
 
+        /* v53：借这个 200ms 的固定节拍采一次诊断数据。
+         * 为什么放这里而不是 UI 任务里：UI 现在被按键左右，醒来时刻不规律，
+         * 拿它当计时基准算百分比会飘。看门狗是雷打不动的 200ms，最稳。
+         * Diag_Sample 内部不满 1 秒就直接返回，不阻塞，不影响喂狗。 */
+        Diag_Sample();
+
         vTaskDelay(pdMS_TO_TICKS(WDG_TASK_MS));
     }
 }
@@ -1470,10 +1621,13 @@ static void Task_UI(void *arg)
         /* ★ 平时就睡在这行上。
          *   - 按键中断 → 立刻醒（返回值 > 0）
          *   - 没人按   → 睡满 250ms 醒来刷屏（返回值 == 0）
-         * 这一步替换掉了原来的 vTaskDelay(20)，任务不再空转，
-         * 空闲任务因此能拿到更多时间（CPU 空闲率会明显上升）。 */
+         * 这一步替换掉了原来的 vTaskDelay(20)，任务不再空转。
+         * 真实的收益是"唤醒次数从 50/s 降到 4/s"（第 10 页的 W 就是它），
+         * 而不是空闲率大涨 —— 20ms 轮询一次只花几微秒，
+         * 删掉它对 CPU 占用的影响本来就在千分之一量级。 */
         (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(UI_REFRESH_MS));
         s_hb[HB_UI]++;
+        s_ui_wake++;                 /* v53：诊断页的唤醒计数（第 10 页 W） */
 
         /* 醒来不一定真有键按着（也可能只是刷屏到点），所以先扫一次；
          * 只要键还在动作就继续 20ms 采一次 ——
@@ -1726,15 +1880,18 @@ static void Task_Hist(void *arg)
  * vApplicationStackOverflowHook()，屏幕会直接显示是哪个任务溢出的。 */
 static void App_CreateTasks(void)
 {
-    xTaskCreate(Task_ESP,    "ESP",  384, NULL, 4, NULL);
-    xTaskCreate(Task_Modbus, "MB",   192, NULL, 3, NULL);
-    xTaskCreate(Task_UI,     "UI",   320, NULL, 2, &s_ui_task);
-    xTaskCreate(Task_Hist,   "HIST", 176, NULL, 1, NULL);
+    /* v53：栈大小统一从 s_task_words 取，句柄回填到 s_task_h。
+     * 这样栈大小只有一处定义，不会出现"表里写 320、建任务时给 384"的错位 ——
+     * 那种错位会让诊断页的百分比算错，而且极难发现。 */
+    xTaskCreate(Task_ESP,    "ESP",  s_task_words[DT_ESP],  NULL, 4, &s_task_h[DT_ESP]);
+    xTaskCreate(Task_Modbus, "MB",   s_task_words[DT_MB],   NULL, 3, &s_task_h[DT_MB]);
+    xTaskCreate(Task_UI,     "UI",   s_task_words[DT_UI],   NULL, 2, &s_task_h[DT_UI]);
+    xTaskCreate(Task_Hist,   "HIST", s_task_words[DT_HIST], NULL, 1, &s_task_h[DT_HIST]);
     /* v49：看门狗任务，优先级 0（最低）。
      * 栈 128 字 = 512 字节就够：它只做几次减法比较，不调 printf。
      * 堆要跟着从 6KB 加到 7KB（见 FreeRTOSConfig.h），
      * 否则这个任务建不出来，xTaskCreate 会静默返回失败 —— 那就白装了。 */
-    xTaskCreate(Task_WDG,    "WDG",  128, NULL, 0, NULL);
+    xTaskCreate(Task_WDG,    "WDG",  s_task_words[DT_WDG],  NULL, 0, &s_task_h[DT_WDG]);
 }
 
 /* USER CODE END 0 */
@@ -1819,7 +1976,7 @@ int main(void)
   Modbus_RS485_Init();               /* PB0 方向脚，平时保持接收 */
   LCD_Init();
   LCD_Clear();
-  LCD_PrintString(0, 0, "TH+MPU+ESP v52");    /* 16 字符，正好占满一行 */
+  LCD_PrintString(0, 0, "TH+MPU+ESP v53");    /* 16 字符，正好占满一行 */
   /* v52：第 2 行报编译时刻（__DATE__/__TIME__）。
    * 这是判断"OTA 到底有没有装上新程序"最硬的证据：旧固件里没有这串字符。
    * 只显示 1.2 秒（UI_BOOT_HOLD_MS），想看清可以按住复位键多看几眼。 */

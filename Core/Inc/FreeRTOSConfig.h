@@ -54,7 +54,10 @@
 #define configUSE_PREEMPTION                     1
 #define configSUPPORT_STATIC_ALLOCATION          1
 #define configSUPPORT_DYNAMIC_ALLOCATION         1
-#define configUSE_IDLE_HOOK                      0
+/* v53：打开空闲钩子，用来统计 CPU 空闲率。
+ *      vApplicationIdleHook 每 tick 被调一次，一秒内的调用次数 % 就是空闲百分比。
+ *      代价是一条函数指针调用（每 tick 几微秒），换来一个能量化系统负载的数字。 */
+#define configUSE_IDLE_HOOK                      1
 #define configUSE_TICK_HOOK                      0
 #define configCPU_CLOCK_HZ                       ( SystemCoreClock )
 #define configTICK_RATE_HZ                       ((TickType_t)1000)
@@ -82,6 +85,10 @@ to exclude the API function. */
 #define INCLUDE_vTaskDelayUntil             0
 #define INCLUDE_vTaskDelay                  1
 #define INCLUDE_xTaskGetSchedulerState      1
+/* v53：诊断页要查每个任务"历史最少还剩多少栈"。
+ *      这个宏为 0 时 uxTaskGetStackHighWaterMark 不会编进内核（调用直接报链接错误），
+ *      打开它每个任务多占一个 uint16 计数，五个任务才 10 字节。 */
+#define INCLUDE_uxTaskGetStackHighWaterMark 1
 
 /* Cortex-M specific definitions. */
 #ifdef __NVIC_PRIO_BITS
