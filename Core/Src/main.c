@@ -91,7 +91,7 @@ void MX_FREERTOS_Init(void);
  *   --------   ------   ------   ------------------------------------
  *   ESP          4      10ms     推进 AT 状态机、补发历史、变化上报
  *   Modbus       3      300ms    轮流读两个从站
- *   按键+屏       2      20ms     扫键、拼页、刷 I2C 屏
+ *   按键+屏       2      按需      v52：中断唤醒，按住时 20ms 采，空闲时睡
  *   存历史        1      5000ms   写 Flash（擦扇区卡 400ms 也只卡自己）
  *
  * 优先级怎么定的：
@@ -107,7 +107,7 @@ void MX_FREERTOS_Init(void);
 /* ---------------- 各个任务的节拍（毫秒） ---------------- */
 #define ESP_TASK_MS        10      /* 状态机轮询，越快越不容易丢串口数据 */
 #define MB_TASK_MS         300     /* 每 300ms 问一个从站，两站各 600ms */
-#define UI_TASK_MS         20      /* 按键扫描 */
+#define UI_TASK_MS         20      /* 按住键时的采样间隔（空闲时任务在睡，不走这个值） */
 #define UI_REFRESH_MS      250     /* 屏幕自动刷新 */
 #define UI_BOOT_HOLD_MS    1200    /* 开机版本号停留时间 */
 
@@ -333,10 +333,17 @@ static char    g_cache[UI_LINES][LINE_CHARS + 1];
 static SensorSnap s_snap;
 static ESP_Diag   s_diag;
 
-/* ---------- 按键（非阻塞、带消抖、KEY2 支持按住连发） ----------
- * 为什么用轮询而不是外部中断：
- *   ① "按住连翻"必须能读到当前电平，中断只能告诉你"变了一下"；
- *   ② 20ms 扫一次，人手按不到这么快，足够了。 */
+/* ---------- 按键（中断唤醒 + 按住期间轮询，带消抖、KEY2 支持按住连发） ----------
+ * v52 的分工：
+ *   中断    只负责"有人按了"这一声通知，电平判断一概不做；
+ *   任务    被叫醒后每 20ms 采一次，直到键松开为止。
+ *
+ * 为什么不能全交给中断：
+ *   ① 消抖至少连采 25ms，中断处理函数里不能睡，做不到；
+ *   ② "按住连翻"要知道"现在是否还按着"，中断只知道"刚变了一下"。
+ *
+ * 所以中断只当门铃：门铃响才起床，没人按时任务在睡。
+ * v51 之前是"每 20ms 醒一次问一句按了吗"，250 次里有 249 次是白醒。 */
 typedef struct {
     uint8_t  stable;    /* 消抖后的电平（1=高电平，不一定等于"按下"） */
     uint8_t  last;      /* 上次读到的原始电平 */
@@ -1416,7 +1423,7 @@ static void Task_Modbus(void *arg)
     }
 }
 
-/* ---- 任务 3：按键 + 显示（优先级 2，20ms 扫一次键，250ms 刷一次屏） ---- */
+/* ---- 任务 3：按键 + 显示（优先级 2，v52：中断唤醒，空闲时不占 CPU） ---- */
 static void Task_UI(void *arg)
 {
     (void)arg;
@@ -1429,55 +1436,76 @@ static void Task_UI(void *arg)
     g_disp_tick = HAL_GetTick();
 
     for (;;) {
-        s_hb[HB_UI]++;           /* v49：心跳（20ms 一轮，看门狗给它 3000ms 宽限） */
-        uint8_t k1 = Key_Read(&g_key1, KEY1_PORT, KEY1_PIN, 0);   /* 不允许连发 */
-        uint8_t k2 = Key_Read(&g_key2, KEY2_PORT, KEY2_PIN, 1);   /* 允许按住连翻 */
+        /* ★ 平时就睡在这行上。
+         *   - 按键中断 → 立刻醒（返回值 > 0）
+         *   - 没人按   → 睡满 250ms 醒来刷屏（返回值 == 0）
+         * 这一步替换掉了原来的 vTaskDelay(20)，任务不再空转，
+         * 空闲任务因此能拿到更多时间（CPU 空闲率会明显上升）。 */
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(UI_REFRESH_MS));
+        s_hb[HB_UI]++;
 
-        if (k1) {
-            /* KEY1：翻页，7 页循环 */
-            g_page = (uint8_t)((g_page + 1) % UI_PAGES);
-            if (g_page == PAGE_HIST) {
-                /* 刚进历史页时先显示最新那条，符合"我想看刚才的数据"的直觉 */
-                uint8_t n = Hist_Count();
-                g_hist_view = n ? (uint8_t)(n - 1) : 0;
-            }
-            g_disp_tick = HAL_GetTick();
-            UI_Refresh();                    /* 按下立刻换页，不等 250ms */
-        } else if (k2) {
-            if (g_page == PAGE_HIST) {
-                /* KEY2 在历史页：翻下一条，到底绕回第一条 */
-                uint8_t n = Hist_Count();
-                if (n) g_hist_view = (uint8_t)((g_hist_view + 1) % n);
-            } else if (g_page == PAGE_WAVE) {
-                /* KEY2 在波形页：温度 / 湿度 两条曲线来回切。
-                 * 单色屏没法用颜色区分两条线，索性一次只画一条。 */
-                s_wave_which = (uint8_t)(s_wave_which ^ 1u);
-            } else if (g_page == PAGE_OTA) {
-                /* v50：KEY2 在升级页 = 开始 / 取消 / 重试。
-                 *
-                 * 这里直接调 Ota_Start()，没有转手给 ESP 任务。
-                 * 它只做三件事：清标志、清串口缓冲、发一条 AT+CIPCLOSE，
-                 * 都是原子操作。万一正好打断 ESP 任务的一次解析，
-                 * 最坏结果是它超时重连一次，不影响升级本身。 */
-                uint8_t st = Ota_State();
-                if (st == OTA_S_BUSY) {
-                    Ota_Abort();                 /* 下载中：取消 */
-                } else if (st == OTA_S_IDLE || st == OTA_S_FAIL) {
-                    Ota_Start();                 /* 待机/失败：开始或重试 */
+        /* 醒来不一定真有键按着（也可能只是刷屏到点），所以先扫一次；
+         * 只要键还在动作就继续 20ms 采一次 ——
+         * 消抖（要连采 25ms）和 KEY2 按住连发（要读到"还按着"）
+         * 都靠这一段，界面逻辑本身一个字没改。 */
+        for (;;) {
+            uint8_t k1 = Key_Read(&g_key1, KEY1_PORT, KEY1_PIN, 0);   /* 不允许连发 */
+            uint8_t k2 = Key_Read(&g_key2, KEY2_PORT, KEY2_PIN, 1);   /* 允许按住连翻 */
+
+            if (k1) {
+                /* KEY1：翻页，9 页循环 */
+                g_page = (uint8_t)((g_page + 1) % UI_PAGES);
+                if (g_page == PAGE_HIST) {
+                    /* 刚进历史页时先显示最新那条，符合"我想看刚才的数据"的直觉 */
+                    uint8_t n = Hist_Count();
+                    g_hist_view = n ? (uint8_t)(n - 1) : 0;
                 }
-                /* OTA_S_OK 阶段正在等重启，按键不理 */
-            } else {
-                /* KEY2 在其他页：一键跳回第 1 页，演示时不用一路按过去 */
-                g_page = PAGE_DATA;
+                g_disp_tick = HAL_GetTick();
+                UI_Refresh();                    /* 按下立刻换页，不等 250ms */
+            } else if (k2) {
+                if (g_page == PAGE_HIST) {
+                    /* KEY2 在历史页：翻下一条，到底绕回第一条 */
+                    uint8_t n = Hist_Count();
+                    if (n) g_hist_view = (uint8_t)((g_hist_view + 1) % n);
+                } else if (g_page == PAGE_WAVE) {
+                    /* KEY2 在波形页：温度 / 湿度 两条曲线来回切。
+                     * 单色屏没法用颜色区分两条线，索性一次只画一条。 */
+                    s_wave_which = (uint8_t)(s_wave_which ^ 1u);
+                } else if (g_page == PAGE_OTA) {
+                    /* v50：KEY2 在升级页 = 开始 / 取消 / 重试。
+                     *
+                     * 这里直接调 Ota_Start()，没有转手给 ESP 任务。
+                     * 它只做三件事：清标志、清串口缓冲、发一条 AT+CIPCLOSE，
+                     * 都是原子操作。万一正好打断 ESP 任务的一次解析，
+                     * 最坏结果是它超时重连一次，不影响升级本身。 */
+                    uint8_t st = Ota_State();
+                    if (st == OTA_S_BUSY) {
+                        Ota_Abort();                 /* 下载中：取消 */
+                    } else if (st == OTA_S_IDLE || st == OTA_S_FAIL) {
+                        Ota_Start();                 /* 待机/失败：开始或重试 */
+                    }
+                    /* OTA_S_OK 阶段正在等重启，按键不理 */
+                } else {
+                    /* KEY2 在其他页：一键跳回第 1 页，演示时不用一路按过去 */
+                    g_page = PAGE_DATA;
+                }
+                g_disp_tick = HAL_GetTick();
+                UI_Refresh();
             }
-            g_disp_tick = HAL_GetTick();
-            UI_Refresh();
-        } else if ((HAL_GetTick() - g_disp_tick) >= UI_REFRESH_MS) {
-            g_disp_tick = HAL_GetTick();
-            UI_Refresh();
-        }
 
-        vTaskDelay(pdMS_TO_TICKS(UI_TASK_MS));
+            /* 250ms 刷屏节拍：按住键不放的时候，屏幕也不能停住不刷 */
+            if ((HAL_GetTick() - g_disp_tick) >= UI_REFRESH_MS) {
+                g_disp_tick = HAL_GetTick();
+                UI_Refresh();
+            }
+
+            /* 键松开了（并且电平已稳）就回去睡，不再 20ms 空转 */
+            if (!Key_Busy(&g_key1, KEY1_PORT, KEY1_PIN) &&
+                !Key_Busy(&g_key2, KEY2_PORT, KEY2_PIN)) break;
+
+            s_hb[HB_UI]++;
+            vTaskDelay(pdMS_TO_TICKS(UI_TASK_MS));
+        }
     }
 }
 
