@@ -100,6 +100,25 @@ Bootloader 16KB + App 48KB，镜像暂存在 W25Q64，
 
 ---
 
+## 阶段六：RTOS 事件驱动（v52）
+
+**v52　按键改中断唤醒，UI 任务空闲时不占 CPU**
+问题：5 个任务全是 `vTaskDelay` 轮询，其中 UI 任务最浪费 —— 20 ms 醒一次，
+一秒醒 50 次，真有按键的时刻不到 1%。等于拿 RTOS 当定时器用。
+做法：PB13 / PA8 改成 EXTI 上升沿中断，中断里只做一件事
+`vTaskNotifyGiveFromISR`；UI 任务改成 `ulTaskNotifyTake(pdTRUE, 250 ms)`，
+有按键立刻醒、进 20 ms 采样循环，键松开就回去睡；没按键则睡满 250 ms 顺手刷屏。
+保留：消抖（连采 25 ms）、KEY2 按住连发（0.5 s 后每 180 ms）、250 ms 刷屏节拍。
+
+两个容易踩的点：
+
+1. **EXTI 优先级必须 ≥ 5**（`configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY`）。
+   填 4 的话 `vTaskNotifyGiveFromISR` 会破坏内核，症状是随机死机而不是编译报错。
+2. **只改能改的任务**。Modbus 主站定时问从站、看门狗周期检查、
+   采集按业务周期写 Flash —— 这些"轮询"是协议决定的，改成事件驱动会改坏语义。
+
+---
+
 ## 如果重来一次
 
 1. **第一天就上 Git**。现在 v5→v50 是 40 多个复制出来的文件夹，占了 60MB，
