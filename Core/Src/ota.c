@@ -495,6 +495,16 @@ static uint8_t  s_srv_b[4];              /* 当前地址的 4 个字节，落盘
  * 为什么要有这个中间状态，见 Ota_SaveCfg() 的注释。 */
 static volatile uint8_t s_cfg_dirty;
 
+/* ==== v56：配置自检用的快照（只读，给屏幕看）====
+ *
+ * 屏幕每 250ms 刷一次。如果每次刷屏都去 W25Q64 读一遍配置区，
+ * 就会和 Task_Hist 写历史页在 SPI 总线上抢 —— 那正是"悄悄写坏一页"的成因。
+ * 所以这里只在"真的读/写过 Flash 的那一刻"顺手记下结果，
+ * 刷屏任务只读下面这几个变量，永远不碰总线。 */
+static uint8_t s_cfg_chk = OTA_CFG_EMPTY;    /* 配置区状态（OTA_CFG_xxx） */
+static char    s_cfg_ip[16] = "--none--";    /* Flash 里存的那份地址 */
+static volatile uint8_t s_cfg_erase;         /* 1 = 待擦除配置区（恢复默认） */
+
 /* 前 n 字节累加，用来发现"擦到一半断电"留下的半截数据。
  * 不用 CRC32：这里只有 10 个字节，累加已经够，还省一段代码。 */
 static uint16_t Cfg_Sum(const uint8_t *p, uint16_t n)
@@ -529,15 +539,45 @@ static uint8_t Ip_Parse(const char *s, uint8_t out[4])
     return 1;
 }
 
+/* 判一块配置数据是不是好的。纯检查，不改任何状态 ——
+ * 这样"开机要不要用它"和"屏幕上该显示什么"用的是同一套判据，
+ * 不会出现"屏幕说 OK、实际却没用上"这种自相矛盾。 */
+static uint8_t Cfg_Check(const SysCfg *c)
+{
+    if (c->magic != CFG_MAGIC) {
+        /* 刚擦干净的扇区读出来是 16 个 0xFF */
+        return (c->magic == 0xFFFFFFFFUL) ? OTA_CFG_EMPTY : OTA_CFG_MAGIC;
+    }
+    if (c->sum != Cfg_Sum((const uint8_t *)c, 10)) return OTA_CFG_SUM;
+    if ((c->ip[0] | c->ip[1] | c->ip[2] | c->ip[3]) == 0) return OTA_CFG_EMPTY;
+    return OTA_CFG_OK;
+}
+
+/* 把一次读到的结果记进快照（只让刷屏任务看，不碰总线） */
+static void Cfg_Snap(const SysCfg *c, uint8_t st)
+{
+    s_cfg_chk = st;
+
+    if (st == OTA_CFG_OK) {
+        snprintf(s_cfg_ip, sizeof s_cfg_ip, "%u.%u.%u.%u",
+                 (unsigned)c->ip[0], (unsigned)c->ip[1],
+                 (unsigned)c->ip[2], (unsigned)c->ip[3]);
+    } else {
+        snprintf(s_cfg_ip, sizeof s_cfg_ip, "--none--");
+    }
+}
+
 /* 开机读一次：Flash 里存过就覆盖默认值。返回 1=用了存过的配置 */
 uint8_t Ota_LoadCfg(void)
 {
-    SysCfg c;
+    SysCfg  c;
+    uint8_t st;
 
     if (W25Q64_Read(CFG_OFF, (uint8_t *)&c, sizeof c) != (int)sizeof c) return 0;
-    if (c.magic != CFG_MAGIC) return 0;
-    if (c.sum != Cfg_Sum((const uint8_t *)&c, 10)) return 0;
-    if ((c.ip[0] | c.ip[1] | c.ip[2] | c.ip[3]) == 0) return 0;   /* 全 0 = 没存过 */
+
+    st = Cfg_Check(&c);
+    Cfg_Snap(&c, st);          /* 不管用不用，先把"Flash 里是什么"记下来 */
+    if (st != OTA_CFG_OK) return 0;
 
     snprintf(s_srv_ip, sizeof s_srv_ip, "%u.%u.%u.%u",
              (unsigned)c.ip[0], (unsigned)c.ip[1],
@@ -578,6 +618,7 @@ uint8_t Ota_SetServerIp(const char *ip)
              (unsigned)q[0], (unsigned)q[1], (unsigned)q[2], (unsigned)q[3]);
     s_srv_b[0] = q[0]; s_srv_b[1] = q[1];
     s_srv_b[2] = q[2]; s_srv_b[3] = q[3];
+    s_cfg_erase = 0;        /* 刚改了地址，就别再擦配置区了（后发的一条说了算） */
     s_cfg_dirty = 1;
     return 1;
 }
@@ -588,6 +629,18 @@ uint8_t Ota_SetServerIp(const char *ip)
 uint8_t Ota_SaveCfg(void)
 {
     SysCfg c;
+
+    /* v56：恢复默认 —— 只擦不写。
+     * Ota_LoadCfg() 读到全 0xFF 会判成 EMPTY，自然回落到编译期默认地址，
+     * 所以"擦掉"本身就是"恢复出厂"，不需要再写一份默认值进去。
+     * 这样还多一个好处：擦完立刻断电也是对的。 */
+    if (s_cfg_erase) {
+        if (W25Q64_SectorErase(CFG_OFF / 4096UL) != 4096) return 0;
+        s_cfg_erase = 0;
+        s_cfg_chk   = OTA_CFG_EMPTY;
+        snprintf(s_cfg_ip, sizeof s_cfg_ip, "--none--");
+        return 1;
+    }
 
     if (!s_cfg_dirty) return 2;
 
@@ -602,7 +655,34 @@ uint8_t Ota_SaveCfg(void)
     if (W25Q64_Write(CFG_OFF, (uint8_t *)&c, sizeof c) != (int)sizeof c) return 0;
 
     s_cfg_dirty = 0;        /* 只有真的写成功才清标记，否则下轮重试 */
+    Cfg_Snap(&c, OTA_CFG_OK);   /* 写进去了，屏幕上的 F 行同步变成新地址 */
     return 1;
+}
+
+/* ==== v56：配置自检（全部只读 RAM 快照，不碰 SPI）==== */
+
+uint8_t Ota_CfgStatus(void)  { return s_cfg_chk; }
+const char *Ota_CfgIp(void)  { return s_cfg_ip; }
+/* 注意这里把"待擦除"也算成"有未落盘的事"。
+ * 否则 ip=default 之后 dirty 立刻变 0、屏幕上马上显示 S，
+ * 而实际上那个扇区还没擦 —— 屏幕说"存好了"，真相是"还没动"，
+ * 这种自相矛盾正是这版测试固件最该避免的东西。 */
+uint8_t Ota_CfgDirty(void)   { return (uint8_t)(s_cfg_dirty || s_cfg_erase); }
+const char *Ota_ServerIpDef(void) { return OTA_SERVER_IP; }
+
+/* 恢复编译期默认：立刻改 RAM，擦除交给 Task_Hist。
+ *
+ * 为什么值得留一条后路：改 IP 靠的是 MQTT 下行，而 MQTT 走公网服务器、
+ * 和局域网地址无关 —— 所以就算把地址改成了一个根本不存在的地方，
+ * 照样能再发一条命令改回来。这条命令只是"不想再记默认值是多少"时的省事选项，
+ * 也是配置区真被写坏时的兜底。 */
+void Ota_CfgReset(void)
+{
+    snprintf(s_srv_ip, sizeof s_srv_ip, "%s", OTA_SERVER_IP);
+    s_srv_port  = OTA_SERVER_PORT;
+    s_srv_b[0] = s_srv_b[1] = s_srv_b[2] = s_srv_b[3] = 0;
+    s_cfg_dirty = 0;        /* 待写的新地址作废：现在要的是"擦掉" */
+    s_cfg_erase = 1;
 }
 
 void Ota_Init(void)
