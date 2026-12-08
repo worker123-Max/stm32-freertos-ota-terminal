@@ -447,6 +447,35 @@ static void Fmt1(char *buf, int size, int v)
     else       snprintf(buf, size, "%d.%d",  i, d);
 }
 
+/* v52：把"编译那一刻"写进固件 —— 用来辨认板上到底跑的是哪一版。
+ *
+ * __DATE__ / __TIME__ 是编译器在编译时填进去的字符串，格式由标准定死：
+ *     __DATE__ = "Dec  8 2026"   日是个位时前面补空格（"Dec  8"）
+ *     __TIME__ = "12:25:30"
+ * 它们不可能出现在旧固件里 —— 屏幕上出现这个时间，就说明板上跑的
+ * 正是这次编译出来的二进制。判断 OTA 到底成没成功，看它就够了，
+ * 不用去猜"是不是还停在老程序上"。
+ *
+ * 输出 "B12-08 12:25"（12 字符），一行 16 格放得下。
+ * 不用 sscanf 解析：格式是编译器定死的，按下标取字符比通用解析省 flash。 */
+static void BootStamp(char *buf, int size)
+{
+    static const char mon[] = "JANFEBMARAPRMAYJUNJULAUGSEPOCTNOVDEC";
+    const char *d = __DATE__;
+    const char *t = __TIME__;
+    char     dd[3];
+    unsigned m = 1;
+
+    while (m < 12 && strncmp(d, mon + (m - 1) * 3, 3) != 0) m++;
+
+    dd[0] = d[4];
+    dd[1] = d[5];
+    dd[2] = 0;
+    if (dd[0] == ' ') dd[0] = '0';                  /* " 8" → "08" */
+
+    snprintf(buf, size, "B%02u-%s %.5s", m, dd, t); /* %.5s = "12:25" */
+}
+
 /* 湿度：×100 的整数四舍五入成整数百分比 */
 static int HumiInt(int16_t h)
 {
@@ -692,7 +721,9 @@ static void UI_BuildPage(void)
             }
 
         } else {
-            snprintf(g_line[0], LINE_CHARS + 1, "OTA READY");
+            /* v52：把版本号挂在"待机"行上 —— 板上是不是新程序，翻到这页
+             * 不用按键就能看出来（旧版只显示 "OTA READY"，没有 v52）。 */
+            snprintf(g_line[0], LINE_CHARS + 1, "OTA READY v52");
             snprintf(g_line[1], LINE_CHARS + 1, "LAST VER %lu",
                      (unsigned long)Ota_PendingVersion());
             snprintf(g_line[2], LINE_CHARS + 1, "K2=START %u",
@@ -1788,7 +1819,15 @@ int main(void)
   Modbus_RS485_Init();               /* PB0 方向脚，平时保持接收 */
   LCD_Init();
   LCD_Clear();
-  LCD_PrintString(0, 0, "TH+MPU+ESP v50");    /* 16 字符，正好占满一行 */
+  LCD_PrintString(0, 0, "TH+MPU+ESP v52");    /* 16 字符，正好占满一行 */
+  /* v52：第 2 行报编译时刻（__DATE__/__TIME__）。
+   * 这是判断"OTA 到底有没有装上新程序"最硬的证据：旧固件里没有这串字符。
+   * 只显示 1.2 秒（UI_BOOT_HOLD_MS），想看清可以按住复位键多看几眼。 */
+  {
+      char bs[17];
+      BootStamp(bs, sizeof bs);
+      LCD_PrintString(0, 1, bs);
+  }
   BootMark('0');
 
   /* 先起"板子自己的表"。
