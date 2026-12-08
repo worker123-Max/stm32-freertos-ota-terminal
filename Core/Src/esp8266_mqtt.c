@@ -1256,7 +1256,7 @@ void ESP8266_MQTT_Task(void)
                 s_suback_rc = 0xFF;
                 {
                     uint8_t  sub[48];
-                    uint16_t slen = MQTT_BuildSubscribe(MQTT_TOPIC, sub);
+                    uint16_t slen = MQTT_BuildSubscribe(MQTT_SUB_TOPIC, sub);
                     if (!ESP_StartSend(sub, slen, ESP_STATE_SUBACK)) ESP_Fail();
                 }
             } else {
