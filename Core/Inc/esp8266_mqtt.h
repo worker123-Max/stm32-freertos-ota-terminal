@@ -36,6 +36,10 @@ typedef struct {
     uint16_t pub_bf;      /* 离线补发的条数（重连后 0.2 秒一条追上去的） */
     uint16_t pub_rep;     /* v29：正常上报条数（在线时存一条报一条） */
     uint16_t q_pending;   /* v29：还有几条历史没发出去（补发时看这个数往下掉） */
+    uint8_t  sub_ok;      /* v55：1=SUBACK 确认订阅成功，0=没订上（只影响下行） */
+    uint16_t cmd_cnt;     /* v55：收到并接受的命令条数 */
+    uint16_t cmd_ign;     /* v55：被主动丢掉的下行包（自身回环/保留消息） */
+    char     cmd_last[20];/* v55：最后一条命令原文，屏幕和串口都能看 */
 } ESP_Diag;
 extern volatile ESP_Diag g_esp_diag;
 
@@ -83,6 +87,7 @@ uint8_t ESP8266_MQTT_State(void);
 #define ESP_STATE_SNTP_CFG   16   /* v26：告诉 ESP 用哪个 NTP 服务器、时区多少 */
 #define ESP_STATE_SNTP_WAIT  17   /* v26：静等 1.5 秒，让 ESP 真正同步上 */
 #define ESP_STATE_SNTP_GET   18   /* v26：问一次"现在几点"，解析并校准本机 RTC */
+#define ESP_STATE_SUBACK     19   /* v55：等云端回 SUBACK，确认订阅成功 */
 
 /* v26：状态机是不是"正忙着跟 ESP 收发"。
  * Flash 擦除要 45~400ms，这期间主循环停转，串口环形缓冲会被灌爆，
@@ -95,6 +100,35 @@ uint8_t ESP8266_MQTT_Busy(void);
  * 上层要过一会儿再来问一句：0=还在发/没有结果，1=成功，2=失败。
  * 只有拿到 1 才能推进"已发送到哪一条"。 */
 uint8_t MQTT_TakePubResult(void);
+
+/* =====================================================================
+ * v55：下行命令
+ * ---------------------------------------------------------------------
+ * 云端往同一个主题发一句纯文本，设备订阅后就能收到：
+ *     reboot              重启（不用跑过去按复位）
+ *     ota                 立刻开始 OTA（等价于第 9 页按 K2）
+ *     ip=192.168.1.100    改 OTA 服务器地址并存进 W25Q64
+ *
+ * 每隔 5 秒上报的 JSON 会被云端原样推回设备自己（MQTT 规定 broker
+ * 要发给所有订阅者，含发布者），所以解析时以 '{' 开头的 payload
+ * 一律判为"自己的数据"，直接丢掉 —— 见 esp8266_mqtt.c 的 Cmd_Do()。
+ *
+ * 命令不在中断/收包现场执行，只登记下来，由 Task_ESP 下一轮取走干活。
+ * 原因：改 IP 要擦 Flash（最长 400ms）、重启更不能在解析途中做。
+ * ===================================================================== */
+#define MQTT_CMD_NONE    0
+#define MQTT_CMD_REBOOT  1
+#define MQTT_CMD_OTA     2
+#define MQTT_CMD_SETIP   3
+
+/* 取一条待执行命令。返回 MQTT_CMD_xxx，0 表示没有。
+ * arg/argsz 只在 SETIP 时有用（拿到 "192.168.1.100" 这样的字符串）。
+ * 同一时刻只保留最后一条：20KB RAM 上再开队列不值当，
+ * 而且用户连发三条时，通常只想要最后那条生效。被覆盖的计入 cmd_ign。 */
+uint8_t MQTT_TakeCmd(char *arg, uint8_t argsz);
+
+/* v55：往诊断行里写一句话（第 5 页 RSP 行）。执行命令后回报结果用。 */
+void ESP_Diag_SetResp(const char *txt);
 
 /* =====================================================================
  * v50：OTA 下载用的裸字节接口

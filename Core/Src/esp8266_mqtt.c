@@ -154,10 +154,28 @@ void USART1_IRQHandler(void)
 static char    s_line[96];
 static uint8_t s_line_pos = 0;
 
-/* 收到的云端二进制数据（MQTT 报文），用来抓 CONNACK */
-static uint8_t  s_ipd[32];
+/* 收到的云端二进制数据（MQTT 报文）。
+ *
+ * v55：32 → 64。原来只够装 CONNACK（4 字节），现在还要认 SUBACK（5 字节）
+ * 和下行的 PUBLISH。一条 "ip=192.168.100.200" 命令是
+ * 固定头(2) + 主题长(2) + "sensor004"(9) + 18 字节正文 = 31 字节，
+ * 32 已经贴边了；64 留一倍余量，多占 32 字节 RAM 换掉一台"命令偶尔收不全"的坑。
+ *
+ * 注意：+IPD 比此缓冲大时（比如自己上报的 JSON 是 150 字节），
+ * 多余的字节由 s_ipd_remain 计数吃掉、不留在环形缓冲里，
+ * 所以串口数据流不会错位 —— 只是我们看不到后半截。命令都很短，够用。 */
+static uint8_t  s_ipd[64];
 static uint8_t  s_ipd_len = 0;
 static uint16_t s_ipd_remain = 0;
+
+/* v55：SUBACK 的返回码。0xFF=还没收到。
+ * 单独存一份而不用 f_xxx 标志：SUBACK 常在 "SEND OK" 之前到达，
+ * 而每次 ESP_Goto() 都会 Flags_Clear()，用标志位会被自己擦掉。 */
+static volatile uint8_t s_suback_rc = 0xFF;
+
+/* v55：待执行的下行命令（单槽，被新的覆盖） */
+static volatile uint8_t s_cmd_kind;
+static char    s_cmd_arg[20];
 
 /* 各种"事件旗标"，收到对应文字就置 1，状态机去查 */
 static uint8_t f_ok;         /* "OK" */
@@ -307,6 +325,151 @@ static void LINE_Handle(void)
     s_line_pos = 0;
 }
 
+/* =====================================================================
+ * 3.5 v55：下行数据解析（订阅 → SUBACK → 入站 PUBLISH → 命令表）
+ * ---------------------------------------------------------------------
+ * 这一节是 v55 唯一新增的"读"逻辑。原来的 CONNACK 判断完全不动：
+ * 收到的每个 +IPD 都先过 Inbound_Handle()，它只看两种控制包，
+ * 认不出的一律放过，交给后面现成的 ConnAckCheck()。
+ *
+ * 为什么放在 +IPD 收齐的那一刻就解析，而不是等状态机下一轮：
+ * 一条 +IPD 后面可能紧跟着 "SEND OK" 或另一条 +IPD，两者会挤在同一批
+ * 字节里到达。以前 OTA 就栽在这种"同批到达"上（HTTP 头被当成文本行丢了）。
+ * 边收边判，包一闭合就处理，才不会依赖"下一轮还能读到"。
+ * ===================================================================== */
+
+/*
+ * 执行一条下行命令。
+ *
+ * 两个"必须挡掉"的情况，挡不住的后果都很实在：
+ *
+ * ① 自己发的 JSON 会被推回来
+ *    MQTT 规定 broker 把消息发给所有订阅者，**包括发布者自己**。
+ *    我们每 5 秒上报一条 JSON，订阅之后就会每 5 秒收到自己那条。
+ *    这些正文一律以 '{' 开头，见到就丢。
+ *
+ * ② 保留消息（RETAIN）会被补发
+ *    新订阅者一连上，服务器会把该主题"最后一条"补给它。如果那条
+ *    正好是 reboot，就会变成：连上 → 收到 reboot → 重启 → 连上 → …
+ *    永远上不了线。所以对 reboot / ota 这类"执行一次就变天"的命令，
+ *    凡是 RETAIN=1 的一律不执行。
+ *    ip= 是幂等的（改成同一个地址没有副作用），允许被补发重放 ——
+ *    这反而是好事：换热点后板子一上线就自动用回旧地址。
+ */
+static void Cmd_Do(const char *raw, uint8_t retain)
+{
+    char    cmd[20];
+    uint8_t i = 0, c = 0;
+
+    /* 去首尾空白：网页输入框里很容易多带一个空格 */
+    while (raw[i] == ' ' || raw[i] == '\t') i++;
+    while (raw[i] && c < sizeof(cmd) - 1) cmd[c++] = raw[i++];
+    cmd[c] = '\0';
+    while (c > 0 && (cmd[c-1] == ' ' || cmd[c-1] == '\t')) cmd[--c] = '\0';
+
+    if (c == 0) return;
+
+    /* ① 自己的上报回环 */
+    if (cmd[0] == '{') {
+        if (g_esp_diag.cmd_ign < 65000) g_esp_diag.cmd_ign++;
+        return;
+    }
+
+    /* ② 保留消息里的"破坏性"命令不执行（见上面注释） */
+    if (retain && (!strcmp(cmd, "reboot") || !strcmp(cmd, "ota"))) {
+        if (g_esp_diag.cmd_ign < 65000) g_esp_diag.cmd_ign++;
+        return;
+    }
+
+    /* ③ 认命令 */
+    if (!strcmp(cmd, "reboot")) {
+        s_cmd_kind = MQTT_CMD_REBOOT;
+    } else if (!strcmp(cmd, "ota")) {
+        s_cmd_kind = MQTT_CMD_OTA;
+    } else if (!strncmp(cmd, "ip=", 3) && cmd[3]) {
+        /* IP 的合法性在这里不判 —— 交给 Ota_SetServerIp()。
+         * 它要用同一份解析去写 Flash，判两次不如判一次，免得
+         * "这里放行、那里拒绝"出现两套标准。 */
+        strncpy(s_cmd_arg, cmd + 3, sizeof(s_cmd_arg) - 1);
+        s_cmd_arg[sizeof(s_cmd_arg) - 1] = '\0';
+        s_cmd_kind = MQTT_CMD_SETIP;
+    } else {
+        /* 不认识的内容：记下来但不执行，屏幕上能看到收到了什么。
+         * （g_esp_diag 是 volatile 的，往里写字符串要显式去掉 volatile 修饰，
+         *   否则 strncpy 的形参类型对不上，编译器会报 #167-D。） */
+        if (g_esp_diag.cmd_ign < 65000) g_esp_diag.cmd_ign++;
+        strncpy((char *)g_esp_diag.cmd_last, cmd, sizeof(g_esp_diag.cmd_last) - 1);
+        g_esp_diag.cmd_last[sizeof(g_esp_diag.cmd_last) - 1] = '\0';
+        return;
+    }
+
+    if (g_esp_diag.cmd_cnt < 65000) g_esp_diag.cmd_cnt++;
+    strncpy((char *)g_esp_diag.cmd_last, cmd, sizeof(g_esp_diag.cmd_last) - 1);
+    g_esp_diag.cmd_last[sizeof(g_esp_diag.cmd_last) - 1] = '\0';
+}
+
+/* 入站 PUBLISH：固定头 + 变长剩余长度 + 主题 + [包ID] + 正文 */
+static void Publish_Handle(const uint8_t *b, uint16_t n)
+{
+    uint8_t  b0, qos, retain, k;
+    uint16_t i, hdr, rem = 0, mul = 1, tlen, plen, c;
+    char     cmd[20];
+
+    /* 最小一包：2 字节头 + 2 字节主题长 + 至少 1 字节主题 */
+    if (n < 5) return;
+
+    b0     = b[0];
+    qos    = (uint8_t)((b0 >> 1) & 0x03);
+    retain = (uint8_t)(b0 & 0x01);
+
+    /* 剩余长度：变长编码，最多 4 字节，每字节低 7 位有效 */
+    i = 1;
+    for (k = 0; k < 4 && i < n; k++) {
+        uint8_t d = b[i++];
+        rem = (uint16_t)(rem + (uint16_t)(d & 0x7F) * mul);
+        if (!(d & 0x80)) break;
+        mul = (uint16_t)(mul * 128);
+    }
+    hdr = i;                                  /* 正文起点（相对包尾计算用） */
+
+    if ((uint32_t)i + 2 > n) return;
+    tlen = (uint16_t)(((uint16_t)b[i] << 8) | b[i + 1]);
+    i = (uint16_t)(i + 2);
+    if ((uint32_t)i + tlen > n) return;        /* 主题被截断：这条不要 */
+    i = (uint16_t)(i + tlen);
+    if (qos) i = (uint16_t)(i + 2);            /* QoS>0 才有 2 字节包 ID */
+    if (i >= n) return;                        /* 没有正文 */
+
+    /* 按剩余长度切出本包边界：万一一条 +IPD 里塞了两个包，
+     * 只处理第一个，别让后面的字节混进正文 */
+    if (rem && (uint32_t)hdr + rem < n) n = (uint16_t)(hdr + rem);
+
+    plen = (uint16_t)(n - i);
+    c = 0;
+    while (c < plen && c < sizeof(cmd) - 1) {
+        char ch = (char)b[i + c];
+        if (ch == '\r' || ch == '\n' || ch == '\0') break;
+        cmd[c++] = ch;
+    }
+    cmd[c] = '\0';
+
+    Cmd_Do(cmd, retain);
+}
+
+/* 一个 +IPD 的字节全部到齐时调用一次 */
+static void Inbound_Handle(void)
+{
+    if (s_ipd_len == 0) return;
+
+    if ((s_ipd[0] & 0xF0) == 0x30) {           /* PUBLISH 家族：0x30~0x3F */
+        Publish_Handle(s_ipd, s_ipd_len);
+    } else if ((s_ipd[0] & 0xF0) == 0x90) {    /* SUBACK：90 03 <包ID> <返回码> */
+        s_suback_rc = (s_ipd_len >= 5) ? s_ipd[4] : 0x80;
+        g_esp_diag.sub_ok = (s_suback_rc == 0x00) ? 1 : 0;
+    }
+    /* 其余（CONNACK 0x20 等）不在这里处理，留给状态机的 ConnAckCheck() */
+}
+
 /*
  * 把环形缓冲里的字节全部消化掉。逐字节判断，因为有三类东西混在一条流里。
  */
@@ -319,6 +482,10 @@ static void ESP_RxDrain(void)
         if (s_ipd_remain > 0) {
             if (s_ipd_len < sizeof(s_ipd)) s_ipd[s_ipd_len++] = ch;
             s_ipd_remain--;
+            /* v55：这一包收齐了，立刻解析。不等到状态机下一轮 ——
+             * 紧随其后的 "SEND OK" 或下一条 +IPD 可能就在同一批字节里，
+             * 拖一步就可能被别的东西搅掉（OTA 曾栽在这上面）。 */
+            if (s_ipd_remain == 0) Inbound_Handle();
             continue;
         }
 
@@ -460,6 +627,38 @@ static uint16_t MQTT_BuildPublish(const char *json, uint8_t *buf)
     return p;
 }
 
+/* SUBSCRIBE 报文（QoS 0，v55）
+ *
+ *  0x82                 固定头：类型 8(SUBSCRIBE) | 低 4 位必须为 0010
+ *                        —— 这一位是协议里规定的，写成 0x80 会被服务器
+ *                           直接断开连接（不是回 ERROR，是断链，很难查）
+ *  <剩余长度>
+ *  0x00 0x01            包标识符。QoS 0 本来不需要，但报文格式要求必须有
+ *  0x00 <len>           主题长度
+ *  <主题>
+ *  0x00                 请求的 QoS = 0
+ *
+ * 为什么订阅和上报用同一个主题：
+ *   巴法云的控制台是"选中哪个主题就往哪个主题发"，用同一个主题，
+ *   用户不用再学一个新名字，网页上那个输入框直接就能发命令。
+ *   代价是自己上报的 JSON 会被推回来 —— Cmd_Do() 里用 '{' 挡掉了。
+ */
+static uint16_t MQTT_BuildSubscribe(const char *topic, uint8_t *buf)
+{
+    uint16_t tlen   = (uint16_t)strlen(topic);
+    uint16_t remain = (uint16_t)(2 + 2 + tlen + 1);
+    uint16_t p = 0;
+
+    buf[p++] = 0x82;
+    p += EncodeLen(remain, &buf[p]);
+    buf[p++] = 0x00; buf[p++] = 0x01;        /* 包 ID */
+    buf[p++] = (uint8_t)(tlen >> 8);
+    buf[p++] = (uint8_t)(tlen & 0xFF);
+    memcpy(&buf[p], topic, tlen); p += tlen;
+    buf[p++] = 0x00;                          /* QoS 0 */
+    return p;
+}
+
 /* ==================== 5. 非阻塞状态机 ==================== */
 
 /* 状态编号见 esp8266_mqtt.h 里的 ESP_STATE_xxx */
@@ -509,7 +708,8 @@ static uint8_t StageOf(uint8_t st)
     case ESP_STATE_CIPSTART:    return 3;
     case ESP_STATE_SEND_PROMPT:
     case ESP_STATE_SEND_DATA:
-    case ESP_STATE_WAIT_ACK:    return 4;
+    case ESP_STATE_WAIT_ACK:
+    case ESP_STATE_SUBACK:      return 4;    /* v55：订阅也算 MQTT 握手的一步 */
     case ESP_STATE_ONLINE:      return 5;
     default:                    return 0;
     }
@@ -549,6 +749,7 @@ static void ESP_Fail(void)
     g_mqtt_connected = 0;
     if (g_esp_diag.retry_cnt < 9999) g_esp_diag.retry_cnt++;
     g_esp_diag.mqtt_ok = 0;
+    g_esp_diag.sub_ok  = 0;         /* v55：连接没了，订阅自然也没了 */
 
     /* v30：连续失败指数退避。
      * 第一次失败还是 5 秒（网络抖一下，马上就能回来）；
@@ -618,6 +819,7 @@ uint8_t ESP8266_MQTT_Busy(void)
     case ESP_STATE_SEND_PROMPT:   /* 等 '>'，3 秒内没吃掉提示符就失败 */
     case ESP_STATE_SEND_DATA:     /* 等 SEND OK */
     case ESP_STATE_WAIT_ACK:      /* 等 CONNACK */
+    case ESP_STATE_SUBACK:        /* v55：等 SUBACK，最长 3 秒 */
     case ESP_STATE_CIPSTART:      /* 等 TCP CONNECT */
     case ESP_STATE_SNTP_GET:      /* 等时间字符串 */
         return 1;
@@ -651,6 +853,12 @@ void ESP8266_MQTT_Init(void)
     g_mqtt_connected = 0;
     g_esp_diag.stage = 0;
     g_esp_diag.mqtt_rc = 0xFF;      /* v20：还没收到 CONNACK，先标成"无应答" */
+
+    /* v55：下行通道的初值 */
+    s_suback_rc = 0xFF;
+    s_cmd_kind  = MQTT_CMD_NONE;
+    s_cmd_arg[0] = '\0';
+    g_esp_diag.sub_ok = 0;
 
     /* ★ 关键一步：打开 USART1 的"收到数据"中断。
      *   v13 就是漏了这一句，HAL_UART_Init 不会自动开，于是永远收不到 AT 应答。
@@ -1006,7 +1214,14 @@ void ESP8266_MQTT_Task(void)
                 s_pub_res  = 1;
                 s_pub_busy = 0;
             }
-            ESP_Goto(next, (next == ESP_STATE_WAIT_ACK) ? MQTT_ACK_TIMEOUT_MS : 0);
+            /* v55：SUBSCRIBE 发完要去等 SUBACK，给它 3 秒；
+             * 上线（ONLINE）不需要超时，所以还是 0。 */
+            {
+                uint32_t tmo = (next == ESP_STATE_WAIT_ACK) ? MQTT_ACK_TIMEOUT_MS
+                             : (next == ESP_STATE_SUBACK)   ? 3000UL
+                             : 0UL;
+                ESP_Goto(next, tmo);
+            }
         } else if (f_send_fail || f_error || TimedOut()) {
             g_esp_diag.stage = 4;
             /* v29：发布包失败，告诉上层"别推进已发送" */
@@ -1028,7 +1243,22 @@ void ESP8266_MQTT_Task(void)
                 g_esp_diag.mqtt_ok = 1;        /* 云端接受了，正式上线 */
                 g_esp_diag.stage   = 5;
                 s_fail_streak = 0;             /* v30：连上了，退避清零 */
-                ESP_Goto(ESP_STATE_ONLINE, 0);
+
+                /* v55：握手通过后第一件事是订阅下行主题。
+                 *
+                 * 顺序不能反：MQTT 协议规定 CONNECT 被接受（CONNACK=0）之后
+                 * 才允许发 SUBSCRIBE。提前发，服务器不是回一个错误码，
+                 * 而是直接断开 TCP —— 表现是"每连必断"，很难看出原因。
+                 *
+                 * 订阅失败不致命：上报是上行、订阅是下行，断了下行顶多少
+                 * 了远程命令，数据照传。所以不走 ESP_Fail()，由下面的
+                 * SUBCACK 分支统一收尾（超时也照样去 ONLINE）。 */
+                s_suback_rc = 0xFF;
+                {
+                    uint8_t  sub[48];
+                    uint16_t slen = MQTT_BuildSubscribe(MQTT_TOPIC, sub);
+                    if (!ESP_StartSend(sub, slen, ESP_STATE_SUBACK)) ESP_Fail();
+                }
             } else {
                 /* rc: 1=协议版本不对 2=ClientID 被拒 4=用户名密码错 5=没授权
                  *
@@ -1060,11 +1290,34 @@ void ESP8266_MQTT_Task(void)
         break;
     }
 
+    /* ---- v55：等 SUBACK（订阅回执） ---- */
+    case ESP_STATE_SUBACK:
+        if (s_suback_rc != 0xFF) {
+            if (s_suback_rc == 0x00) {
+                g_esp_diag.sub_ok = 1;
+            } else {
+                /* 返回码非 0 = 云端拒绝了这次订阅（大多是主题名不允许订阅）。
+                 * 不重试、也不失败重连：重连一遍还是同样的结果，只会
+                 * 让设备在"连上→订不上→重连"里空转，连上报都做不了。 */
+                g_esp_diag.sub_ok = 0;
+                DIAG_SetResp("SUB REJECTED");
+            }
+            ESP_Goto(ESP_STATE_ONLINE, 0);
+        } else if (TimedOut()) {
+            /* 3 秒没等到 SUBACK：可能是平台不回、也可能那几字节丢了。
+             * 照样上线 —— 上行能用比下行完整重要。 */
+            g_esp_diag.sub_ok = 0;
+            DIAG_SetResp("NO SUBACK");
+            ESP_Goto(ESP_STATE_ONLINE, 0);
+        }
+        break;
+
     /* ---- 在线：断线检测 + 心跳 ---- */
     case ESP_STATE_ONLINE:
         if (f_closed || f_wifi_lost) {
             /* 连接被云端或网络断开：重新走一遍 */
             g_esp_diag.mqtt_ok = 0;
+            g_esp_diag.sub_ok  = 0;
             g_esp_diag.stage   = 0;
             s_ipd_len = 0;
             s_ipd_remain = 0;
@@ -1151,6 +1404,41 @@ uint8_t MQTT_TakePubResult(void)
     uint8_t r = s_pub_res;
     s_pub_res = 0;
     return r;
+}
+
+/* v55：让上层（main.c）能往诊断行里写一句话。
+ * 命令执行结果（IP SET OK / IP BAD）显示在第 5 页的 RSP 行，
+ * 不用额外开一页，也不用多占 RAM。 */
+void ESP_Diag_SetResp(const char *txt)
+{
+    DIAG_SetResp(txt);
+}
+
+/* v55：上层取一条待执行的下行命令。
+ *
+ * 为什么不在收包现场直接执行：
+ *   改 IP 要擦 W25Q64（最长 400ms），重启更是不能在半截解析里做。
+ *   收包发生在 ESP_RxDrain() 里，那里正握着串口数据流，一动就会丢字节。
+ *   所以只登记，由 Task_ESP 下一轮（10ms 后）取走干。
+ *
+ * 单槽而不是队列：RAM 只剩 3.6KB，再开一个队列不划算；而且用户
+ * 手打命令连发三条时，真正想要的几乎总是最后那条。 */
+uint8_t MQTT_TakeCmd(char *arg, uint8_t argsz)
+{
+    uint8_t k = s_cmd_kind;
+
+    if (k == MQTT_CMD_NONE) return MQTT_CMD_NONE;
+
+    if (arg != NULL && argsz > 0) {
+        uint8_t i = 0;
+        if (k == MQTT_CMD_SETIP) {
+            while (s_cmd_arg[i] && i < argsz - 1) { arg[i] = s_cmd_arg[i]; i++; }
+        }
+        arg[i] = '\0';
+    }
+
+    s_cmd_kind = MQTT_CMD_NONE;
+    return k;
 }
 
 /* =====================================================================
